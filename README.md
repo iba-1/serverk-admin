@@ -138,6 +138,7 @@ perché l'email esce dallo stesso server che sta male.
 ```bash
 bash harden-06-memory-guard.sh --dry-run           # stato attuale e valori che verranno applicati
 bash harden-06-memory-guard.sh                     # fasi interattive, fuori orario di punta (pochi minuti)
+# su serverk01: RLIMIT_MEM_SOFT_MB=1024 RLIMIT_MEM_HARD_MB=1536 bash harden-06-memory-guard.sh (vedi "Effetti sui siti")
 bash harden-06-memory-guard.sh --verify            # controllo, anche nei giorni seguenti
 ```
 
@@ -165,11 +166,14 @@ Effetti sui siti, da sapere prima:
 - `MaxRequestWorkers 75` vale per **tutte** le connessioni di tutti i siti, anche file statici: nei picchi
   le richieste in più aspettano in coda invece di creare nuovi `php-cgi`. Il valore viene da
   (5120 − 512) MB / 50 MB per `php-cgi`, arrotondato a multipli di 25.
-- `RLimitMEM` limita la memoria **virtuale** di ogni processo CGI, non quella residente: oltre a `memory_limit` servono
-  circa 300 MB per l'interprete (`PHP_VIRT_OVERHEAD_MB`). Il pre-flight avvisa per ogni php.ini globale
-  (`ea-php*`, `alt-php*`) e per sito (`php.ini`/`.user.ini` sotto `public_html`, fino a 3 livelli) che supera
-  il limite. Sul server (16/12) un sito ha `memory_limit` 512M: con il default 768 MB le sue richieste più pesanti
-  possono fallire; valuta `RLIMIT_MEM_SOFT_MB=1024 RLIMIT_MEM_HARD_MB=1536`.
+- `RLimitMEM` limita la memoria **virtuale** (VSZ) di ogni processo CGI, non quella residente. Un `php-cgi`
+  a riposo occupa già ~400 MB di spazio virtuale (misurato su serverk01 il 16/12: 403-405 MB, RSS ~41 MB),
+  quindi con il default 768 MB a uno script restano ~365 MB oltre la base. Il pre-flight avvisa per ogni
+  php.ini globale (`ea-php*`, `alt-php*`) e per sito (`php.ini`/`.user.ini` sotto `public_html`, fino a 3 livelli)
+  il cui `memory_limit` + 400 MB (`PHP_VIRT_OVERHEAD_MB`) supera il limite.
+- **Su serverk01, con i valori di default, il sito con `memory_limit` 512M (~915 MB) può ricevere errori 500
+  sulle richieste più pesanti.** Per serverk01 applica quindi con
+  `RLIMIT_MEM_SOFT_MB=1024 RLIMIT_MEM_HARD_MB=1536 bash harden-06-memory-guard.sh`.
 - Quando il cgroup è pieno il kernel uccide il processo più grande al suo interno, in pratica un `php-cgi`:
   il visitatore vede un errore 500, il master Apache resta (verificato nel test sotto).
 

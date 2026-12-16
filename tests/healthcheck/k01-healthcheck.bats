@@ -1,0 +1,353 @@
+#!/usr/bin/env bats
+# Tests for monitor/k01-healthcheck.sh.
+# Run inside the test container: tests/healthcheck/run.sh
+# Everything the script reads from the system is faked through K01_* variables
+# or stub commands placed first in PATH; the HTTP probe and the Healthchecks.io
+# ping go to a real local HTTP server (fake_http.py).
+
+SCRIPT="$BATS_TEST_DIRNAME/../../monitor/k01-healthcheck.sh"
+
+setup_file() {
+    export FAKE_DIR="$BATS_FILE_TMPDIR/http"
+    mkdir -p "$FAKE_DIR"
+    python3 "$BATS_TEST_DIRNAME/fake_http.py" "$FAKE_DIR/port" "$FAKE_DIR/hc.log" 3>&- &
+    echo $! > "$FAKE_DIR/pid"
+    for _ in $(seq 50); do [[ -s "$FAKE_DIR/port" ]] && break; sleep 0.1; done
+    [[ -s "$FAKE_DIR/port" ]]
+}
+
+teardown_file() {
+    kill "$(cat "$FAKE_DIR/pid")" 2>/dev/null || true
+}
+
+setup() {
+    PORT=$(cat "$FAKE_DIR/port")
+    BASE="http://127.0.0.1:$PORT"
+    T="$BATS_TEST_TMPDIR"
+    : > "$FAKE_DIR/hc.log"
+    mkdir -p "$T/bin" "$T/state" "$T/proc/4242"
+
+    # Stub commands --------------------------------------------------------
+    cat > "$T/bin/pgrep" <<'EOF'
+#!/bin/bash
+# pgrep -c -x php-cgi -> fake count; exit 1 when 0 like the real pgrep
+n=$(cat "$FAKE_PHPCGI_FILE" 2>/dev/null || echo 0)
+echo "$n"; [[ "$n" -gt 0 ]]
+EOF
+    cat > "$T/bin/journalctl" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$FAKE_JOURNAL_ARGS"
+cat "$FAKE_JOURNAL" 2>/dev/null || true
+EOF
+    cat > "$T/bin/fake-sendmail" <<'EOF'
+#!/bin/bash
+[[ "$(cat "$FAKE_MAIL_EXIT_FILE" 2>/dev/null || echo 0)" == 0 ]] || { cat >/dev/null; exit 75; }
+{ cat; echo "=====END====="; } >> "$FAKE_MAIL_LOG"
+EOF
+    chmod +x "$T/bin/"*
+    export PATH="$T/bin:$PATH"
+    export FAKE_PHPCGI_FILE="$T/phpcgi" FAKE_JOURNAL="$T/journal" FAKE_JOURNAL_ARGS="$T/journal.args"
+    export FAKE_MAIL_LOG="$T/mail.log" FAKE_MAIL_EXIT_FILE="$T/mail.exit"
+    : > "$FAKE_MAIL_LOG"
+    echo 3 > "$FAKE_PHPCGI_FILE"
+
+    # Fake /proc ------------------------------------------------------------
+    set_meminfo 8000000 4000000 5000000 5000000
+    echo "0.50 0.40 0.30 1/200 4242" > "$T/loadavg"
+
+    # Env file ----------------------------------------------------------------
+    cat > "$T/alert.env" <<EOF
+ALERT_TO="ops@example.invalid"
+ALERT_FROM="k01@example.invalid"
+HC_PING_URL="$BASE/hc/test-uuid"
+PROBE_URLS="$BASE/ok"
+PROBE_TIMEOUT=2
+LOAD1_MAX=24
+PHPCGI_MAX=100
+EOF
+    chmod 600 "$T/alert.env"
+
+    export K01_ENV_FILE="$T/alert.env"
+    export K01_STATE_DIR="$T/state"
+    export K01_PROC_MEMINFO="$T/meminfo"
+    export K01_PROC_LOADAVG="$T/loadavg"
+    export K01_MAIL_CMD="$T/bin/fake-sendmail"
+    export K01_GUARD_DROPIN="$T/no-guard.conf"
+    export K01_HTTPD_MEMCG_DIR="$T/memcg"
+    export K01_HTTPD_PIDFILE="$T/httpd.pid"
+    export K01_PROC_ROOT="$T/proc"
+    export K01_NOW=1000000
+}
+
+# MemTotal, MemAvailable, SwapTotal, SwapFree (kB)
+set_meminfo() {
+    cat > "$T/meminfo" <<EOF
+MemTotal:       $1 kB
+MemFree:          100000 kB
+MemAvailable:   $2 kB
+SwapTotal:      $3 kB
+SwapFree:       $4 kB
+EOF
+}
+
+run_hc() { run bash "$SCRIPT" "$@"; }
+at() { export K01_NOW=$((1000000 + $1 * 60)); }   # minutes after t0
+mails() { grep -c '=====END=====' "$FAKE_MAIL_LOG" || true; }
+last_subject() { grep '^Subject:' "$FAKE_MAIL_LOG" | tail -1; }
+hc_lines() { cat "$FAKE_DIR/hc.log"; }
+
+# --- configuration ------------------------------------------------------------
+
+@test "env file missing: refuses to run, exit 2, no mail, no ping" {
+    rm -f "$T/alert.env"
+    run_hc
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"non trovato"* ]]
+    [ "$(mails)" -eq 0 ]
+    [ -z "$(hc_lines)" ]
+}
+
+@test "env file readable by others: refuses to run, exit 2" {
+    chmod 644 "$T/alert.env"
+    run_hc
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"permessi"* ]]
+    [ "$(mails)" -eq 0 ]
+    [ -z "$(hc_lines)" ]
+}
+
+@test "env file without ALERT_TO: refuses to run, exit 2" {
+    sed -i '/^ALERT_TO=/d' "$T/alert.env"
+    run_hc
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"ALERT_TO"* ]]
+}
+
+# --- healthy path -------------------------------------------------------------
+
+@test "healthy: no mail, success ping to Healthchecks, state ok" {
+    run_hc
+    [ "$status" -eq 0 ]
+    [ "$(mails)" -eq 0 ]
+    grep -q "^POST /hc/test-uuid " "$FAKE_DIR/hc.log"
+    ! grep -q "/fail" "$FAKE_DIR/hc.log"
+    grep -q '^status=ok$' "$T/state/state"
+}
+
+# --- state machine: start -> reminder every 30 min -> recovered ----------------
+
+@test "low MemAvailable: one alert, then quiet, reminder at 30 min, recovered once" {
+    set_meminfo 8000000 400000 5000000 5000000     # 5 % available
+    at 0; run_hc
+    [ "$status" -eq 0 ]
+    [ "$(mails)" -eq 1 ]
+    [[ "$(last_subject)" == *"ALLARME"* ]]
+    grep -q "MemAvailable" "$FAKE_MAIL_LOG"
+    grep -q "^To: ops@example.invalid" "$FAKE_MAIL_LOG"
+    grep -q "^From: k01@example.invalid" "$FAKE_MAIL_LOG"
+    grep -q "^POST /hc/test-uuid/fail " "$FAKE_DIR/hc.log"
+
+    at 1;  run_hc; [ "$(mails)" -eq 1 ]
+    at 29; run_hc; [ "$(mails)" -eq 1 ]
+    at 30; run_hc; [ "$(mails)" -eq 2 ]
+    [[ "$(last_subject)" == *"PROMEMORIA"* ]]
+    at 45; run_hc; [ "$(mails)" -eq 2 ]
+    at 60; run_hc; [ "$(mails)" -eq 3 ]
+
+    set_meminfo 8000000 4000000 5000000 5000000
+    : > "$FAKE_DIR/hc.log"
+    at 61; run_hc
+    [ "$(mails)" -eq 4 ]
+    [[ "$(last_subject)" == *"RISOLTO"* ]]
+    grep -q "^POST /hc/test-uuid " "$FAKE_DIR/hc.log"
+    ! grep -q "/fail" "$FAKE_DIR/hc.log"
+    at 62; run_hc; [ "$(mails)" -eq 4 ]
+}
+
+@test "swap used above threshold raises an alert" {
+    set_meminfo 8000000 4000000 5000000 1000000    # 80 % swap used
+    run_hc
+    [ "$(mails)" -eq 1 ]
+    grep -q "Swap" "$FAKE_MAIL_LOG"
+}
+
+@test "load above threshold raises an alert" {
+    echo "30.00 10.00 5.00 1/200 4242" > "$T/loadavg"
+    run_hc
+    [ "$(mails)" -eq 1 ]
+    grep -qi "load" "$FAKE_MAIL_LOG"
+}
+
+@test "too many php-cgi processes raises an alert" {
+    echo 150 > "$FAKE_PHPCGI_FILE"
+    run_hc
+    [ "$(mails)" -eq 1 ]
+    grep -q "php-cgi" "$FAKE_MAIL_LOG"
+}
+
+# --- HTTP probe -----------------------------------------------------------------
+
+@test "probe HTTP 500: alert only at the 3rd consecutive failure" {
+    sed -i "s|^PROBE_URLS=.*|PROBE_URLS=\"$BASE/ok $BASE/err\"|" "$T/alert.env"
+    at 0; run_hc; [ "$(mails)" -eq 0 ]
+    at 1; run_hc; [ "$(mails)" -eq 0 ]
+    at 2; run_hc; [ "$(mails)" -eq 1 ]
+    grep -q "$BASE/err" "$FAKE_MAIL_LOG"
+    ! grep -q "$BASE/ok:" "$FAKE_MAIL_LOG"
+}
+
+@test "probe success resets the consecutive failure counter" {
+    sed -i "s|^PROBE_URLS=.*|PROBE_URLS=\"$BASE/flaky\"|" "$T/alert.env"
+    echo 500 > "$FAKE_DIR/flaky"
+    at 0; run_hc
+    at 1; run_hc
+    echo 200 > "$FAKE_DIR/flaky"
+    at 2; run_hc
+    echo 500 > "$FAKE_DIR/flaky"
+    at 3; run_hc
+    at 4; run_hc
+    [ "$(mails)" -eq 0 ]
+    at 5; run_hc
+    [ "$(mails)" -eq 1 ]
+}
+
+@test "probe URL removed from config: its failure counter is dropped" {
+    sed -i "s|^PROBE_URLS=.*|PROBE_URLS=\"$BASE/err\"|" "$T/alert.env"
+    at 0; run_hc
+    at 1; run_hc
+    sed -i "s|^PROBE_URLS=.*|PROBE_URLS=\"$BASE/ok\"|" "$T/alert.env"
+    at 2; run_hc
+    [ "$(grep -c '^probe_' "$T/state/state")" -eq 1 ]
+}
+
+@test "probe timeout counts as failure" {
+    sed -i "s|^PROBE_URLS=.*|PROBE_URLS=\"$BASE/slow\"|; s|^PROBE_TIMEOUT=.*|PROBE_TIMEOUT=1|" "$T/alert.env"
+    at 0; run_hc
+    at 1; run_hc
+    at 2; run_hc
+    [ "$(mails)" -eq 1 ]
+    grep -qi "timeout" "$FAKE_MAIL_LOG"
+}
+
+@test "probe DNS failure counts as failure" {
+    sed -i "s|^PROBE_URLS=.*|PROBE_URLS=\"http://k01-test.invalid/\"|" "$T/alert.env"
+    at 0; run_hc
+    at 1; run_hc
+    at 2; run_hc
+    [ "$(mails)" -eq 1 ]
+    grep -qi "DNS" "$FAKE_MAIL_LOG"
+}
+
+# --- unhappy paths of the alert channels -----------------------------------------
+
+@test "mailer fails: state not advanced, retried next run, Healthchecks still told" {
+    set_meminfo 8000000 400000 5000000 5000000
+    echo 75 > "$FAKE_MAIL_EXIT_FILE"
+    at 0; run_hc
+    [ "$status" -eq 0 ]
+    [ "$(mails)" -eq 0 ]
+    [[ "$output" == *"invio email fallito"* ]]
+    grep -q "^POST /hc/test-uuid/fail " "$FAKE_DIR/hc.log"
+    echo 0 > "$FAKE_MAIL_EXIT_FILE"
+    at 1; run_hc
+    [ "$(mails)" -eq 1 ]
+    [[ "$(last_subject)" == *"ALLARME"* ]]
+}
+
+@test "recovered mail fails: retried on the next run" {
+    set_meminfo 8000000 400000 5000000 5000000
+    at 0; run_hc; [ "$(mails)" -eq 1 ]
+    set_meminfo 8000000 4000000 5000000 5000000
+    echo 75 > "$FAKE_MAIL_EXIT_FILE"
+    at 1; run_hc; [ "$(mails)" -eq 1 ]
+    echo 0 > "$FAKE_MAIL_EXIT_FILE"
+    at 2; run_hc; [ "$(mails)" -eq 2 ]
+    [[ "$(last_subject)" == *"RISOLTO"* ]]
+}
+
+@test "Healthchecks unreachable: run completes, alert mail still sent" {
+    sed -i "s|^HC_PING_URL=.*|HC_PING_URL=\"http://127.0.0.1:9/hc/x\"|" "$T/alert.env"
+    set_meminfo 8000000 400000 5000000 5000000
+    run_hc
+    [ "$status" -eq 0 ]
+    [ "$(mails)" -eq 1 ]
+    [[ "$output" == *"ping Healthchecks fallito"* ]]
+}
+
+@test "concurrent run: second instance exits quietly when the lock is held" {
+    set_meminfo 8000000 400000 5000000 5000000
+    exec 9>"$T/state/lock"
+    flock -n 9
+    run_hc
+    [ "$status" -eq 0 ]
+    [ "$(mails)" -eq 0 ]
+    [ -z "$(hc_lines)" ]
+    exec 9>&-
+}
+
+# --- containment events -------------------------------------------------------------
+
+@test "earlyoom kill in the journal: one event mail, not repeated" {
+    cat > "$FAKE_JOURNAL" <<'EOF'
+sending SIGTERM to process 3101 uid 99 "php-cgi": badness 912, VmRSS 51 MiB
+EOF
+    at 0; run_hc
+    [ "$(mails)" -eq 1 ]
+    [[ "$(last_subject)" == *"earlyoom"* ]]
+    grep -q 'php-cgi' "$FAKE_MAIL_LOG"
+    : > "$FAKE_JOURNAL"
+    at 1; run_hc
+    [ "$(mails)" -eq 1 ]
+    # the second query starts where the first one stopped
+    tail -1 "$FAKE_JOURNAL_ARGS" | grep -q -- "--since @1000000"
+}
+
+@test "Apache cgroup OOM kills: baseline silent, increase mails once" {
+    mkdir -p "$T/memcg"
+    printf 'oom_kill_disable 0\nunder_oom 0\noom_kill 4\n' > "$T/memcg/memory.oom_control"
+    at 0; run_hc; [ "$(mails)" -eq 0 ]
+    printf 'oom_kill_disable 0\nunder_oom 0\noom_kill 9\n' > "$T/memcg/memory.oom_control"
+    at 1; run_hc; [ "$(mails)" -eq 1 ]
+    [[ "$(last_subject)" == *"limite memoria Apache"* ]]
+    grep -q '5 process' "$FAKE_MAIL_LOG"
+    at 2; run_hc; [ "$(mails)" -eq 1 ]
+}
+
+@test "Apache cgroup OOM kills on cgroup v2 (memory.events)" {
+    mkdir -p "$T/memcg"
+    printf 'low 0\nhigh 0\nmax 3\noom 1\noom_kill 1\n' > "$T/memcg/memory.events"
+    at 0; run_hc
+    printf 'low 0\nhigh 0\nmax 9\noom 3\noom_kill 3\n' > "$T/memcg/memory.events"
+    at 1; run_hc
+    [ "$(mails)" -eq 1 ]
+    grep -q '2 process' "$FAKE_MAIL_LOG"
+}
+
+@test "guard installed and Apache master outside httpd.service: alert" {
+    touch "$T/guard.conf"
+    export K01_GUARD_DROPIN="$T/guard.conf"
+    echo 4242 > "$T/httpd.pid"
+    printf '11:memory:/user.slice\n1:name=systemd:/user.slice\n' > "$T/proc/4242/cgroup"
+    run_hc
+    [ "$(mails)" -eq 1 ]
+    grep -q "httpd.service" "$FAKE_MAIL_LOG"
+}
+
+@test "guard installed and Apache master inside httpd.service: no alert" {
+    touch "$T/guard.conf"
+    export K01_GUARD_DROPIN="$T/guard.conf"
+    echo 4242 > "$T/httpd.pid"
+    printf '11:memory:/system.slice/httpd.service\n1:name=systemd:/system.slice/httpd.service\n' > "$T/proc/4242/cgroup"
+    run_hc
+    [ "$(mails)" -eq 0 ]
+}
+
+# --- manual test -------------------------------------------------------------------
+
+@test "--test sends a test mail and a success ping" {
+    run_hc --test
+    [ "$status" -eq 0 ]
+    [ "$(mails)" -eq 1 ]
+    [[ "$(last_subject)" == *"TEST"* ]]
+    grep -q "^POST /hc/test-uuid " "$FAKE_DIR/hc.log"
+}

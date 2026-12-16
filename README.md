@@ -76,7 +76,7 @@ da ~170 IP. Questi script limitano il danno qualunque sia l'origine del traffico
 |---|---|---|
 | `monitor/k01-healthcheck.sh` | avvisa | Ogni minuto controlla RAM, swap, load, numero di `php-cgi` e 2-3 pagine PHP reali. Manda un'email quando inizia un problema, un promemoria ogni 30 min e un'email "risolto". A ogni giro fa un ping a Healthchecks.io, che avvisa da fuori se il server smette di rispondere. |
 | `harden-06-memory-guard.sh` | contiene | Mette Apache e tutti i `php-cgi` in un *cgroup* (un recinto del kernel con un suo limite di memoria) da 5 GB su 8: un'ondata viene uccisa dentro Apache e MariaDB, posta, DNS e SSH restano su. Abbassa `Timeout` da 300 a 60 s, limita `MaxRequestWorkers` a 75, mette un limite per singolo CGI. |
-| earlyoom (installato da harden-06) | recupera | Se RAM disponibile **e** swap libera scendono sotto il 10%, uccide processi scegliendo prima i `php-cgi` ed evitando (non esclude in modo assoluto) `mariadbd`, `sshd`, `exim`, `dovecot`, `pdns_server`, `cpsrvd`, `lfd`, `httpd`, `systemd`, `crond`, `chkservd`, `tailwatchd`. Interviene in secondi, non in ore. |
+| earlyoom (installato da harden-06) | recupera | Se la RAM disponibile scende sotto il 10% **e** la swap libera sotto il 50%, uccide processi scegliendo prima i `php-cgi` ed evitando (non esclude in modo assoluto) `mariadbd`, `sshd`, `exim`, `dovecot`, `pdns_server`, `cpsrvd`, `lfd`, `clamd`, `spamd`, `httpd`, `systemd`, `crond`, `chkservd`, `tailwatchd`. Interviene in secondi, prima che la swap si riempia. |
 
 ### Prima di iniziare
 
@@ -103,7 +103,8 @@ Alla fine propone un'email di prova e un ping: controlla che arrivino entrambi. 
 toccato senza `--reconfigure`. Backup e `rollback.sh` in `/root/k01-healthcheck-backup_*`
 (il rollback lascia lo stato in `/var/lib/k01-healthcheck`, cancellabile a mano).
 
-URL da sondare: pagine PHP vere ma leggere, che rispondono 2xx/3xx, di 2-3 siti diversi (meglio uno dei siti
+URL da sondare: pagine PHP vere ma leggere, che rispondono 2xx (i redirect vengono seguiti, fino a 3: conta la
+pagina finale, quindi un rimando a una pagina di errore o di login è un fallimento), di 2-3 siti diversi (meglio uno dei siti
 legacy). Il probe parte dal server stesso, ogni minuto; l'allarme scatta al terzo fallimento di fila.
 
 | Soglia (default, cambiabile nell'env file) | Variabile |
@@ -111,9 +112,9 @@ legacy). Il probe parte dal server stesso, ogni minuto; l'allarme scatta al terz
 | RAM disponibile < 10% | `MEM_AVAIL_MIN_PCT` |
 | swap usata > 50% | `SWAP_USED_MAX_PCT` |
 | load a 1 min > 3 × CPU | `LOAD1_MAX` |
-| più di 100 `php-cgi` | `PHPCGI_MAX` |
+| `php-cgi` oltre l'80% di `MaxRequestWorkers` letto da httpd.conf (con harden-06: 60 su 75; senza httpd.conf: 60) | `PHPCGI_MAX` |
 | probe fallito 3 volte di fila, timeout 10 s | `PROBE_FAILS`, `PROBE_TIMEOUT` |
-| promemoria ogni 30 min | `REMIND_MIN` |
+| promemoria ogni 30 min (anche le email "earlyoom" e "limite memoria Apache": al massimo una ogni 30 min, con il totale dei processi terminati) | `REMIND_MIN` |
 
 Log: `journalctl -t k01-healthcheck`. Prova manuale: `k01-healthcheck.sh --test`.
 I controlli sul cgroup di Apache si attivano da soli quando è installato harden-06.
@@ -146,7 +147,7 @@ Le fasi, ognuna con conferma (`y` procede, `n` salta, `q` esce; `--yes` le esegu
 |---|---|---|
 | 0 | backup in `/root/harden-06-backup_<data>_<pid>/` e `rollback.sh` | senza questa fase le altre vengono saltate |
 | 1 | `Timeout 60`, `MaxRequestWorkers 75`, `RLimitMEM` 768/1024 MB e `RLimitCPU` 60/120 s per CGI via `Cpanel::EA4::Conf`; `CGIDScriptTimeout 60` in un blocco marcato di `pre_virtualhost_global.conf`; rebuild, `httpd -t`, restart | ripristina da solo `ea4.conf` e include |
-| 2 | drop-in `/etc/systemd/system/httpd.service.d/k01-memory-guard.conf` (`MemoryLimit=5120M`, niente swap per Apache), restart, verifica | toglie da solo il drop-in e riavvia Apache senza limite; la fase 1 resta |
+| 2 | drop-in `/etc/systemd/system/httpd.service.d/k01-memory-guard.conf` (`MemoryLimit=5120M` e, se il kernel ha lo swap accounting, `memory.memsw.limit_in_bytes` uguale: niente swap per Apache), restart, verifica | toglie da solo il drop-in e riavvia Apache senza limite; la fase 1 resta. Senza swap accounting si ferma prima (vedi sotto) |
 | 3 | installa e configura earlyoom | le fasi 1-2 restano applicate e valide da sole |
 | 4 | verifica: legge il limite dal kernel (`memory.limit_in_bytes`), controlla che master Apache, figli e `php-cgi` siano nel cgroup, earlyoom attivo | si ferma con l'errore esplicito |
 
@@ -157,14 +158,25 @@ l'[Include Editor](https://docs.cpanel.net/whm/service-configuration/include-edi
 
 Effetti sui siti, da sapere prima:
 - Apache si riavvia due volte (fasi 1 e 2).
-- Uno script PHP che dura più di 60 s (export, cron chiamati via HTTP) o usa più di 60 s di CPU viene terminato.
+- Tre limiti diversi, tutti da 60 s: uno script CGI che per 60 s **non manda output** viene interrotto
+  (`CGIDScriptTimeout`); uno che usa 60 s **di CPU** viene terminato (`RLimitCPU`); `Timeout 60` vale per ogni
+  singola attesa di rete. Un export lungo che manda output man mano sopravvive; uno che calcola tutto prima di
+  scrivere (export, cron chiamati via HTTP) no.
 - `MaxRequestWorkers 75` vale per **tutte** le connessioni di tutti i siti, anche file statici: nei picchi
   le richieste in più aspettano in coda invece di creare nuovi `php-cgi`. Il valore viene da
   (5120 − 512) MB / 50 MB per `php-cgi`, arrotondato a multipli di 25.
-- `RLimitMEM` limita la memoria **virtuale** di ogni processo CGI, non quella residente. Il pre-flight avvisa se
-  un `memory_limit` nei php.ini globali (`ea-php*`, `alt-php*`) è vicino al limite; i php.ini per account non li legge.
+- `RLimitMEM` limita la memoria **virtuale** di ogni processo CGI, non quella residente: oltre a `memory_limit` servono
+  circa 300 MB per l'interprete (`PHP_VIRT_OVERHEAD_MB`). Il pre-flight avvisa per ogni php.ini globale
+  (`ea-php*`, `alt-php*`) e per sito (`php.ini`/`.user.ini` sotto `public_html`, fino a 3 livelli) che supera
+  il limite. Sul server (16/12) un sito ha `memory_limit` 512M: con il default 768 MB le sue richieste più pesanti
+  possono fallire; valuta `RLIMIT_MEM_SOFT_MB=1024 RLIMIT_MEM_HARD_MB=1536`.
 - Quando il cgroup è pieno il kernel uccide il processo più grande al suo interno, in pratica un `php-cgi`:
   il visitatore vede un errore 500, il master Apache resta (verificato nel test sotto).
+
+**Swap accounting.** Su cgroup v1 il limite blocca lo swap di Apache solo se il kernel ha lo swap accounting
+(`/sys/fs/cgroup/memory/memory.memsw.limit_in_bytes` esiste; su serverk01 il 16/12 sì). Senza, la fase 2 si ferma:
+il cgroup pieno andrebbe in swap invece di terminare i `php-cgi` (contenimento parziale). Si può procedere lo stesso
+con `ALLOW_NO_SWAP_ACCOUNTING=1`, e anche `--verify` lo richiede per non fallire.
 
 Valori regolabili da variabili d'ambiente prima del comando, ad esempio
 `HTTPD_MEMORY_LIMIT_MB=4608 RLIMIT_MEM_SOFT_MB=1024 RLIMIT_MEM_HARD_MB=1536 bash harden-06-memory-guard.sh`.
@@ -183,6 +195,7 @@ Girano su una workstation con Docker, mai sul server:
 
 ```bash
 tests/healthcheck/run.sh tests/healthcheck/    # bats in container AlmaLinux 8 (healthcheck + installer)
+tests/healthcheck/run.sh tests/memory-guard/harden06.bats   # funzioni di harden-06 su dati cgroup v1 del server
 tests/memory-guard/run.sh                      # AlmaLinux 8 + systemd + Apache, cPanel simulato (serve internet)
 ```
 

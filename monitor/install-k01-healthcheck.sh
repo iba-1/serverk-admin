@@ -169,7 +169,7 @@ if [[ $WRITE_ENV -eq 1 ]]; then
         printf 'HC_PING_URL=%q\n' "$HC_PING_URL"
         printf 'PROBE_URLS=%q\n' "$PROBE_URLS"
         echo "# Soglie opzionali (default):"
-        echo "# MEM_AVAIL_MIN_PCT=10 SWAP_USED_MAX_PCT=50 LOAD1_MAX=<nproc*3> PHPCGI_MAX=100"
+        echo "# MEM_AVAIL_MIN_PCT=10 SWAP_USED_MAX_PCT=50 LOAD1_MAX=<nproc*3> PHPCGI_MAX=<80% di MaxRequestWorkers, o 60>"
         echo "# PROBE_TIMEOUT=10 PROBE_FAILS=3 REMIND_MIN=30"
     } > "$tmp"
     chmod 600 "$tmp"

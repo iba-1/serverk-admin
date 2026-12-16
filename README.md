@@ -191,7 +191,11 @@ Log dell'esecuzione: `/root/harden-06-memory-guard_<data>.log`.
 **Rollback**: `bash /root/harden-06-backup_<data>_<pid>/rollback.sh` toglie drop-in ed earlyoom (o ne ripristina
 config e stato se c'era già), ripristina Apache e lo riavvia. Se `ea4.conf` o l'include sono stati modificati dopo
 (WHM, altri script) rimette solo i valori che harden-06 aveva cambiato e toglie solo il suo blocco; altrimenti
-rimette i file del backup identici. Dopo più esecuzioni, per tornare allo stato originale usa il backup **più vecchio**.
+rimette i file del backup identici. Attenzione: le voci che harden-06 aveva cambiato (`timeout`, `maxrequestworkers`,
+`rlimit_*`) tornano comunque ai valori di prima, anche se nel frattempo qualcuno le ha modificate di nuovo (es. RLimitMEM
+alzato da WHM): ricontrollale dopo il rollback. Se cPanel rifiuta il ripristino mirato, il rollback si ferma e stampa il
+comando manuale (`cp -a` del backup di `ea4.conf` + `rebuildhttpdconf`). Dopo più esecuzioni, per tornare allo stato
+originale usa il backup **più vecchio**.
 
 ### Test
 

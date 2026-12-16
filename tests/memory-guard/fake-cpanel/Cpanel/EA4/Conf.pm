@@ -46,6 +46,8 @@ sub as_hr {
 
 sub save_from_hr {
     my ( $self, $hr ) = @_;
+    # test hook: simulate the real API refusing the hash (unverified behaviour)
+    die "save_from_hr: refused (test)\n" if -e '/root/k01-fail-save_from_hr';
     $self->{c} = { %{$hr} };
     return $self->save;
 }

@@ -200,6 +200,25 @@ cp -a /root/rebuild.real /scripts/rebuildhttpdconf
 bash "$rb3" > /root/rollback3b.log 2>&1; rc=$?
 check "same rollback succeeds once the template behaves" test "$rc" -eq 0
 
+step "D-3: rollback stops with manual instructions if save_from_hr fails"
+bash "$H" --yes > /root/apply5.log 2>&1; rc=$?
+check "apply again exit 0" test "$rc" -eq 0
+perl -I/usr/local/cpanel -MCpanel::EA4::Conf -e '$c=Cpanel::EA4::Conf->instance; $c->keepalivetimeout(9); $c->save'
+touch /root/k01-fail-save_from_hr
+rb5=$(ls -d /root/harden-06-backup_* | tail -1)/rollback.sh
+bash "$rb5" > /root/rollback5.log 2>&1; rc=$?
+grep -E 'non ripristinato|cp -a|rebuildhttpdconf' /root/rollback5.log | head -4
+check "rollback exits non-zero when save_from_hr fails" test "$rc" -ne 0
+check "message gives the manual restore (cp -a backup + rebuild)" bash -c "grep -q 'cp -a .*ea4.conf' /root/rollback5.log && grep -q 'rebuildhttpdconf' /root/rollback5.log"
+check "rollback does not claim success" bash -c "! grep -q 'Rollback completato' /root/rollback5.log"
+# follow the printed manual restore while the API still refuses, then rerun
+manual=$(grep -o 'cp -a .* && .*rebuildhttpdconf' /root/rollback5.log | head -1)
+echo "manual restore: $manual"
+bash -c "$manual" > /dev/null
+bash "$rb5" > /root/rollback5b.log 2>&1; rc=$?
+check "after the manual restore the rollback completes (no second API call)" test "$rc" -eq 0
+rm -f /root/k01-fail-save_from_hr
+
 echo
 echo "RESULT: $FAILS failure(s)"
 exit $(( FAILS > 0 ))

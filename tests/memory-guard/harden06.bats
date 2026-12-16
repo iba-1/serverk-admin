@@ -234,6 +234,29 @@ h6() {
     [[ "$output" != *$'\e[2J'* ]]
 }
 
+@test "D-1: a newline in a site directory name does not make the scan read another path" {
+    S="$T/home"
+    nl=$'\n'
+    abs="/k01d1-$$-$BATS_TEST_NUMBER"
+    # directory "x<newline>" containing $abs: find prints ".../x" and "$abs/php.ini"
+    mkdir -p "$S/u/public_html/x${nl}${abs}" "$abs"
+    echo "memory_limit = 128M" > "$S/u/public_html/x${nl}${abs}/php.ini"     # the real file: fine
+    echo "memory_limit = 999G" > "$abs/php.ini"                              # what a line split would read
+    h6 "PHP_INI_GLOBAL=(); SITES_ROOT='$S'; check_memory_limits"
+    [[ "$output" != *"999G"* ]]
+    [[ "$output" != *"$abs/php.ini"* ]]
+}
+
+@test "D-2: child process names and log text never become terminal escapes" {
+    proc_v1 103 /user.slice                        # php-cgi 103 outside Apache's cgroup
+    printf 'a\033[2Jb' > "$T/proc/103/comm"        # raw ESC in the process name
+    h6 'verify_cgroup; warn "literal \\033[3J text"'
+    [[ "$output" == *"103(a??2Jb)"* ]]
+    [[ "$output" != *$'\e[2J'* ]]
+    [[ "$output" != *$'\e[3J'* ]]
+    [[ "$output" == *'literal \033[3J text'* ]]
+}
+
 # --- N-4: module detection must not depend on a SIGPIPE race -------------------------------
 
 @test "mod_cgid detected even when httpd -M prints a lot after it" {

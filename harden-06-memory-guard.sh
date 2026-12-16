@@ -105,33 +105,35 @@ fi
 
 # -- UI (stesso stile di harden-01) ------------------------------------------------
 
-RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'
-BOLD='\033[1m'; DIM='\033[2m'; NC='\033[0m'
+# Colori come byte ESC veri e testo stampato con printf '%s': nessun messaggio
+# (che può contenere testo dei siti) viene interpretato come printf '%s\n' farebbe.
+RED=$'\033[0;31m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; CYAN=$'\033[0;36m'
+BOLD=$'\033[1m'; DIM=$'\033[2m'; NC=$'\033[0m'
 
-log()  { local msg="[$(date '+%Y-%m-%d %H:%M:%S')] $1"; echo -e "$msg" >> "$LOG_FILE"; echo -e "$msg"; }
-info() { echo -e "${CYAN}  ▸ $1${NC}"; }
+log()  { local msg="[$(date '+%Y-%m-%d %H:%M:%S')] $1"; printf '%s\n' "$msg" >> "$LOG_FILE"; printf '%s\n' "$msg"; }
+info() { printf '%s\n' "${CYAN}  ▸ $1${NC}"; }
 ok()   { log "${GREEN}  ✓ $1${NC}"; }
 warn() { log "${YELLOW}  ⚠ $1${NC}"; }
 die()  { log "${RED}  ✗ FATAL: $1${NC}"; exit 1; }
 
 banner() {
     echo ""
-    echo -e "${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
-    echo -e "${BOLD}  $1${NC}"
-    echo -e "${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+    printf '%s\n' "${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+    printf '%s\n' "${BOLD}  $1${NC}"
+    printf '%s\n' "${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
 }
-phase_header() { echo ""; echo -e "${BOLD}── Fase $1: $2 ──${NC}"; }
+phase_header() { echo ""; printf '%s\n' "${BOLD}── Fase $1: $2 ──${NC}"; }
 will_do() {
-    echo -e "${DIM}  Cosa farà:${NC}"
-    while [[ $# -gt 0 ]]; do echo -e "    ${DIM}→${NC} $1"; shift; done
+    printf '%s\n' "${DIM}  Cosa farà:${NC}"
+    while [[ $# -gt 0 ]]; do printf '%s\n' "    ${DIM}→${NC} $1"; shift; done
 }
 undo_hint() {
-    echo -e "  ${CYAN}↩ Undo questa fase:${NC}"
-    while [[ $# -gt 0 ]]; do echo -e "    ${CYAN}$ $1${NC}"; shift; done
+    printf '%s\n' "  ${CYAN}↩ Undo questa fase:${NC}"
+    while [[ $# -gt 0 ]]; do printf '%s\n' "    ${CYAN}$ $1${NC}"; shift; done
 }
 confirm_phase() {
     if [[ $DRY_RUN -eq 1 ]]; then
-        echo -e "  ${YELLOW}[DRY-RUN] Saltato — nessuna modifica.${NC}"
+        printf '%s\n' "  ${YELLOW}[DRY-RUN] Saltato — nessuna modifica.${NC}"
         return 1
     fi
     [[ $YES -eq 1 ]] && return 0
@@ -206,13 +208,15 @@ swap_accounting_ok() {
 # memory_limit PHP (php.ini globali e per sito) vicino a RLimitMEM: avviso.
 # RLimitMEM limita lo spazio virtuale: oltre a memory_limit servono ~PHP_VIRT_OVERHEAD_MB
 # per interprete, estensioni e librerie.
-# Testo scritto dagli utenti dei siti (valori, nomi di cartella) passa da log/echo -e:
-# tutto ciò che non è un carattere "normale" (backslash, ESC, controlli) diventa "?".
+# Testo scritto dagli utenti dei siti (valori, nomi di cartella, nomi di processo)
+# arriva al terminale di root: ciò che non è un carattere "normale" (ESC, controlli,
+# backslash) diventa "?".
 printable() { local x="${1//[^[:alnum:]._\/+=:@ -]/?}"; printf '%s' "${x:0:${2:-200}}"; }
 
 check_memory_limits() {
     local ini ml mlmb num n=0 sini
-    while IFS= read -r ini; do
+    # -print0 / read -d '': un nome di cartella con un "a capo" non spezza il percorso
+    while IFS= read -r -d '' ini; do
         [[ -f "$ini" ]] || continue
         sini=$(printable "$ini")
         ml=$(awk -F= '/^[[:space:]]*memory_limit[[:space:]]*=/ {v = $2} END {gsub(/[[:space:]"\047]/, "", v); print v}' "$ini")
@@ -238,9 +242,9 @@ check_memory_limits() {
             n=$((n+1))
         fi
     done < <(
-        printf '%s\n' "${PHP_INI_GLOBAL[@]}"
+        printf '%s\0' "${PHP_INI_GLOBAL[@]}"
         for d in "$SITES_ROOT"/*/public_html; do
-            [[ -d "$d" ]] && find "$d" -maxdepth 3 \( -name php.ini -o -name .user.ini \) -type f 2>/dev/null
+            [[ -d "$d" ]] && find "$d" -maxdepth 3 \( -name php.ini -o -name .user.ini \) -type f -print0 2>/dev/null
         done
     )
     (( n == 0 )) && ok "memory_limit PHP: nessun valore vicino a RLimitMEM ${RLIMIT_MEM_SOFT_MB}M"
@@ -299,7 +303,7 @@ verify_cgroup() {
         for c in ${kids[$p]:-}; do
             queue+=("$c"); n=$((n + 1))
             [[ -r "$PROC_ROOT/$c/cgroup" ]] || continue
-            in_httpd_cgroup "$c" || outside+=" $c($(cat "$PROC_ROOT/$c/comm" 2>/dev/null))"
+            in_httpd_cgroup "$c" || outside+=" $c($(printable "$(cat "$PROC_ROOT/$c/comm" 2>/dev/null)" 15))"
         done
     done
     if [[ -n "$outside" ]]; then vfail "processi figli di Apache fuori dal cgroup:$outside"
@@ -350,13 +354,13 @@ if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
 # =============================================================================
 
 banner "harden-06: memory guard per Apache/PHP (avvisa, contieni, recupera)"
-[[ $DRY_RUN -eq 1 ]] && echo -e "  ${YELLOW}Modalità DRY-RUN — nessuna modifica verrà applicata.${NC}"
+[[ $DRY_RUN -eq 1 ]] && printf '%s\n' "  ${YELLOW}Modalità DRY-RUN — nessuna modifica verrà applicata.${NC}"
 log "Log file: $LOG_FILE"
 
 # -- Pre-flight -----------------------------------------------------------------------
 
 echo ""
-echo -e "${BOLD}Pre-flight checks:${NC}"
+printf '%s\n' "${BOLD}Pre-flight checks:${NC}"
 [[ $EUID -eq 0 ]] || die "Devi eseguire come root"
 ok "Root: sì"
 [[ -d /usr/local/cpanel && -x "$CPANEL_PERL" ]] || die "cPanel non trovato — script pensato per server cPanel/EA4"
@@ -381,7 +385,7 @@ if [[ $VERIFY_ONLY -eq 1 ]]; then
 fi
 
 echo ""
-echo -e "${BOLD}Stato attuale:${NC}"
+printf '%s\n' "${BOLD}Stato attuale:${NC}"
 prev_backup=$(ls -d /root/harden-06-backup_* 2>/dev/null | head -1 || true)
 [[ -n "$prev_backup" ]] && warn "Esiste già $prev_backup: per tornare allo stato originale usa il rollback.sh del backup PIÙ VECCHIO"
 CUR=$(ea4_get timeout maxrequestworkers serverlimit rlimit_mem_soft rlimit_mem_hard rlimit_cpu_soft rlimit_cpu_hard)
@@ -400,7 +404,7 @@ if rpm -q earlyoom >/dev/null 2>&1; then info "earlyoom: installato ($(systemctl
 check_memory_limits
 
 echo ""
-echo -e "${BOLD}Valori che verranno applicati:${NC}"
+printf '%s\n' "${BOLD}Valori che verranno applicati:${NC}"
 echo "    Timeout                $APACHE_TIMEOUT s"
 echo "    CGIDScriptTimeout      $CGID_SCRIPT_TIMEOUT s"
 echo "    MaxRequestWorkers      $MAX_REQUEST_WORKERS  (= ($HTTPD_MEMORY_LIMIT_MB - $APACHE_BASE_MB) MB / $PHP_RSS_MB MB per php-cgi, multiplo di $THREADS_PER_CHILD)"
@@ -410,7 +414,7 @@ echo "    MemoryLimit Apache     ${HTTPD_MEMORY_LIMIT_MB}M (cgroup httpd.service
 echo "    earlyoom               RAM < ${EARLYOOM_MEM_PCT}% e swap < ${EARLYOOM_SWAP_PCT}%, preferisce $EARLYOOM_PREFER"
 
 echo ""
-echo -e "${BOLD}Piano di esecuzione (5 fasi):${NC}"
+printf '%s\n' "${BOLD}Piano di esecuzione (5 fasi):${NC}"
 echo "  0. Backup completo + rollback.sh"
 echo "  1. Apache: Timeout, MaxRequestWorkers, RLimit (cPanel EA4) + CGIDScriptTimeout"
 echo "  2. Limite memoria cgroup su httpd.service (systemd drop-in)"
@@ -515,7 +519,9 @@ echo "  ✓ Drop-in httpd.service rimosso"
 # (identica byte per byte). Se qualcuno li ha modificati dopo (WHM, php2shell...)
 # si annullano solo le nostre modifiche, per non perdere le sue.
 sha() { sha256sum "$1" 2>/dev/null | awk '{print $1}'; }
-if [[ -n "${APPLIED_EA4_SHA:-}" && "$(sha "$EA4_CONF")" != "$APPLIED_EA4_SHA" ]]; then
+if [[ "$(sha "$EA4_CONF")" == "$(sha "$B/ea4.conf")" ]]; then
+    echo "  ✓ $EA4_CONF è già uguale al backup"
+elif [[ -n "${APPLIED_EA4_SHA:-}" && "$(sha "$EA4_CONF")" != "$APPLIED_EA4_SHA" ]]; then
     echo "  ⚠ $EA4_CONF modificato dopo harden-06: ripristino solo le voci che aveva cambiato"
     # Voce per voce com'era: stesso valore e tipo, oppure chiave rimossa se non
     # c'era. as_hr/save_from_hr (API Cpanel::EA4::Conf) evitano i setter, che
@@ -526,7 +532,13 @@ if [[ -n "${APPLIED_EA4_SHA:-}" && "$(sha "$EA4_CONF")" != "$APPLIED_EA4_SHA" ]]
         for my $k (sort keys %$prev) {
             if ($prev->{$k}{absent}) { delete $h->{$k} } else { $h->{$k} = $prev->{$k}{v} }
         }
-        $c->save_from_hr($h);' "$B/ea4-previous.json"
+        $c->save_from_hr($h);' "$B/ea4-previous.json" || {
+        echo "  ✗ ROLLBACK INCOMPLETO: $EA4_CONF non ripristinato (Cpanel::EA4::Conf ha rifiutato il ripristino mirato)."
+        echo "    Drop-in ed earlyoom sono già stati annullati. Ripristino manuale (perde le modifiche fatte dopo harden-06):"
+        echo "      cp -a $B/ea4.conf $EA4_CONF && $REBUILD && httpd -t && systemctl restart httpd"
+        echo "    poi rilancia questo rollback per togliere il blocco $MARK dall'include e controllare httpd.conf."
+        exit 1
+    }
 else
     cp -a "$B/ea4.conf" "$EA4_CONF"
 fi
@@ -732,7 +744,7 @@ fi
 
 phase_header 4 "Verifica finale"
 if [[ $DRY_RUN -eq 1 ]]; then
-    echo -e "  ${YELLOW}[DRY-RUN] Nessuna modifica applicata.${NC}"
+    printf '%s\n' "  ${YELLOW}[DRY-RUN] Nessuna modifica applicata.${NC}"
     exit 0
 fi
 verify_guard || die "Verifica fallita: $VERIFY_FAILS problemi (vedi sopra). Rollback: bash $BACKUP_DIR/rollback.sh"

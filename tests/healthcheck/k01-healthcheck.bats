@@ -30,9 +30,14 @@ setup() {
     # Stub commands --------------------------------------------------------
     cat > "$T/bin/pgrep" <<'EOF'
 #!/bin/bash
-# pgrep -c -x php-cgi -> fake count; exit 1 when 0 like the real pgrep
-n=$(cat "$FAKE_PHPCGI_FILE" 2>/dev/null || echo 0)
-echo "$n"; [[ "$n" -gt 0 ]]
+# pgrep -c -x php-cgi -> fake count; pgrep -x php-cgi -> fake PID list;
+# exit 1 when nothing matches, like the real pgrep
+if [[ " $* " == *" -c "* ]]; then
+    n=$(cat "$FAKE_PHPCGI_FILE" 2>/dev/null || echo 0)
+    echo "$n"; [[ "$n" -gt 0 ]]
+else
+    cat "$FAKE_PHPCGI_PIDS" 2>/dev/null; [[ -s "$FAKE_PHPCGI_PIDS" ]]
+fi
 EOF
     cat > "$T/bin/journalctl" <<'EOF'
 #!/bin/bash
@@ -46,7 +51,7 @@ EOF
 EOF
     chmod +x "$T/bin/"*
     export PATH="$T/bin:$PATH"
-    export FAKE_PHPCGI_FILE="$T/phpcgi" FAKE_JOURNAL="$T/journal" FAKE_JOURNAL_ARGS="$T/journal.args"
+    export FAKE_PHPCGI_FILE="$T/phpcgi" FAKE_PHPCGI_PIDS="$T/phpcgi.pids" FAKE_JOURNAL="$T/journal" FAKE_JOURNAL_ARGS="$T/journal.args"
     export FAKE_MAIL_LOG="$T/mail.log" FAKE_MAIL_EXIT_FILE="$T/mail.exit"
     : > "$FAKE_MAIL_LOG"
     echo 3 > "$FAKE_PHPCGI_FILE"
@@ -331,6 +336,21 @@ EOF
     run_hc
     [ "$(mails)" -eq 1 ]
     grep -q "httpd.service" "$FAKE_MAIL_LOG"
+}
+
+@test "guard installed and a php-cgi outside httpd.service: alert" {
+    touch "$T/guard.conf"
+    export K01_GUARD_DROPIN="$T/guard.conf"
+    echo 4242 > "$T/httpd.pid"
+    printf '11:memory:/system.slice/httpd.service\n' > "$T/proc/4242/cgroup"
+    mkdir -p "$T/proc/5001" "$T/proc/5002"
+    printf '11:memory:/system.slice/httpd.service\n' > "$T/proc/5001/cgroup"
+    printf '11:memory:/user.slice/user-0.slice\n' > "$T/proc/5002/cgroup"
+    printf '5001\n5002\n' > "$FAKE_PHPCGI_PIDS"
+    run_hc
+    [ "$(mails)" -eq 1 ]
+    grep -q "php-cgi.*5002" "$FAKE_MAIL_LOG"
+    ! grep -q "5001" "$FAKE_MAIL_LOG"
 }
 
 @test "guard installed and Apache master inside httpd.service: no alert" {

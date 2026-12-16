@@ -200,14 +200,24 @@ for url in $PROBE_URLS; do
     fi
 done
 
+# cgroup v1: riga "N:memory:/system.slice/httpd.service"; v2: "0::/system.slice/httpd.service"
+in_httpd_cgroup() {
+    awk -F: '($2 ~ /(^|,)memory(,|$)/ || $1 == "0") && $3 ~ /\/httpd\.service$/ {f=1} END{exit !f}' "$1"
+}
 if [[ -f "$GUARD_DROPIN" ]]; then
     pid=$(cat "$HTTPD_PIDFILE" 2>/dev/null || true)
     if [[ -z "$pid" || ! -r "$PROC_ROOT/$pid/cgroup" ]]; then
         PROBLEMS+=("Apache: PID file $HTTPD_PIDFILE assente o processo non trovato")
-    elif ! awk -F: '($2 ~ /(^|,)memory(,|$)/ || $1 == "0") && $3 ~ /\/httpd\.service$/ {f=1} END{exit !f}' \
-            "$PROC_ROOT/$pid/cgroup"; then
+    elif ! in_httpd_cgroup "$PROC_ROOT/$pid/cgroup"; then
         PROBLEMS+=("Apache (PID $pid) fuori dal cgroup httpd.service: il limite di memoria non si applica. Riavviare con: systemctl restart httpd")
     fi
+    escaped=""
+    for p in $(pgrep -x php-cgi 2>/dev/null || true); do
+        [[ -r "$PROC_ROOT/$p/cgroup" ]] || continue   # processo già terminato
+        in_httpd_cgroup "$PROC_ROOT/$p/cgroup" || escaped+=" $p"
+    done
+    [[ -z "$escaped" ]] || \
+        PROBLEMS+=("php-cgi fuori dal cgroup httpd.service (PID$escaped): non sono coperti dal limite di memoria")
 fi
 
 # -- Eventi una tantum: kill di earlyoom e del limite memoria del cgroup ----------

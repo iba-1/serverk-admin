@@ -9,7 +9,11 @@ pass() { echo "PASS  $1"; }
 fail() { echo "FAIL  $1"; FAILS=$((FAILS + 1)); }
 check() { local d="$1"; shift; if "$@"; then pass "$d"; else fail "$d"; fi; }
 step() { echo; echo "=== $1 ==="; }
+# /proc/meminfo here is the whole Docker VM (shared with other containers):
+# used only for earlyoom's threshold, which reads the same file.
 avail_pct() { awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} END{print int(a*100/t)}' /proc/meminfo; }
+# This container's own anonymous memory (cgroup namespace root), in MB.
+anon_mb() { awk '$1=="anon"{print int($2/1048576)}' /sys/fs/cgroup/memory.stat; }
 memcg=/sys/fs/cgroup/system.slice/httpd.service
 
 snapshot() {
@@ -31,6 +35,8 @@ chmod 600 "$HCD/env"
 printf '#!/bin/bash\ncat >> %s/mail.log\necho =====END===== >> %s/mail.log\n' "$HCD" "$HCD" > "$HCD/mailer"; chmod +x "$HCD/mailer"
 run_hc() { K01_ENV_FILE="$HCD/env" K01_STATE_DIR="$HCD/state" K01_MAIL_CMD="$HCD/mailer" bash "$HC" >> "$HCD/hc.out" 2>&1; }
 
+cp -a /etc/cpanel/ea4/ea4.conf /root/ea4.orig
+cp -a /etc/apache2/conf/httpd.conf /root/httpd.conf.orig
 BASE_PCT=$(avail_pct)
 export HTTPD_MEMORY_LIMIT_MB=512
 export EARLYOOM_MEM_PCT=$((BASE_PCT - 15)) EARLYOOM_SWAP_PCT=100
@@ -58,6 +64,11 @@ check "cgroup memory.max = 512M" test "$(cat $memcg/memory.max)" == 536870912
 check "Apache master in httpd.service cgroup" grep -q 'httpd.service$' /proc/$(cat /run/apache2/httpd.pid)/cgroup
 check "earlyoom active" systemctl is-active -q earlyoom
 check "earlyoom prefers php-cgi" grep -q 'php-cgi' /etc/default/earlyoom
+check "earlyoom swap threshold from EARLYOOM_SWAP_PCT (default 50: unit test)" grep -q -- "-s $EARLYOOM_SWAP_PCT " /etc/default/earlyoom
+check "ThreadsPerChild read from httpd.conf" grep -q 'ThreadsPerChild: 25' /root/apply.log
+check "generated httpd.conf is 0644 (umask restored after backup)" test "$(stat -c %a /etc/apache2/conf/httpd.conf)" == 644
+check "drop-in dir is 0755" test "$(stat -c %a /etc/systemd/system/httpd.service.d)" == 755
+check "include file is 0644" test "$(stat -c %a /etc/apache2/conf.d/includes/pre_virtualhost_global.conf)" == 644
 check "earlyoom started with the php-cgi preference" bash -c "journalctl -u earlyoom -o cat --no-pager | grep -q 'php-cgi'"
 check "normal PHP request still served (200)" test "$(curl -s -o /dev/null -w '%{http_code}' -m 30 'http://127.0.0.1/cgi-bin/php-cgi?mb=50&hold=0')" == 200
 code=$(curl -s -o /dev/null -w '%{http_code}' -m 30 'http://127.0.0.1/cgi-bin/php-cgi?mb=900&hold=0')
@@ -114,15 +125,21 @@ run_hc
 check "healthcheck mailed the cgroup OOM event" grep -q 'limite memoria Apache' "$HCD/mail.log"
 
 step "stress B: php-cgi outside Apache's cgroup -> earlyoom"
+B_ANON=$(anon_mb)
 for i in $(seq 40); do /usr/local/bin/php-cgi /usr/local/bin/hog 50 60 2>/dev/null & done
-min_pct=100
-for s in $(seq 70); do p=$(avail_pct); (( p < min_pct )) && min_pct=$p; sleep 1; done
-wait
-t0=$(date +%s); rec=-1
-for s in $(seq 120); do
-    if (( $(avail_pct) >= BASE_PCT - 5 )); then rec=$(( $(date +%s) - t0 )); break; fi
+min_pct=100 peak_anon=0
+for _ in $(seq 70); do
+    p=$(avail_pct); (( p < min_pct )) && min_pct=$p
+    a=$(anon_mb); (( a > peak_anon )) && peak_anon=$a
     sleep 1
 done
+wait   # every stand-in has exited (killed or finished)
+t0=$(date +%s); rec=-1
+for _ in $(seq 120); do
+    if (( $(anon_mb) <= B_ANON + 100 )); then rec=$(( $(date +%s) - t0 )); break; fi
+    sleep 1
+done
+echo "container anon memory: before ${B_ANON} MB, peak ${peak_anon} MB, after $(anon_mb) MB"
 journalctl -u earlyoom -o cat --no-pager | grep -E 'sending SIG[A-Z]+ to process' > /root/earlyoom.kills || true
 echo "min MemAvailable ${min_pct}%, earlyoom kills: $(wc -l < /root/earlyoom.kills), recovered in ${rec}s"
 head -3 /root/earlyoom.kills
@@ -130,7 +147,7 @@ check "earlyoom killed php-cgi" grep -q '"php-cgi"' /root/earlyoom.kills
 echo "earlyoom kills not of php-cgi:"; grep -v '"php-cgi"' /root/earlyoom.kills || echo "  (none)"
 check "earlyoom killed nothing but php-cgi" test -z "$(grep -v '"php-cgi"' /root/earlyoom.kills)"
 check "protected mariadbd survived" systemctl is-active -q fake-mariadbd
-check "memory back to baseline-5% within 120 s" test "$rec" -ge 0
+check "container memory back to baseline (+100 MB) within 120 s" test "$rec" -ge 0
 run_hc
 check "healthcheck mailed the earlyoom event" grep -q 'earlyoom ha terminato' "$HCD/mail.log"
 systemctl stop fake-mariadbd
@@ -156,13 +173,32 @@ bash "$rb2" > /root/rollback2.log 2>&1; rc=$?
 grep '⚠' /root/rollback2.log
 ea() { perl -MJSON::PP -e 'local $/; open my $f,"<",$ARGV[0]; print decode_json(<$f>)->{$ARGV[1]}' /etc/cpanel/ea4/ea4.conf "$1"; }
 check "rollback 2 exit 0" test "$rc" -eq 0
-check "our ea4 values reverted (timeout $(ea timeout), workers $(ea maxrequestworkers))" test "$(ea timeout):$(ea maxrequestworkers)" == "300:150"
+sed 's/"keepalivetimeout" : 5,/"keepalivetimeout" : 7,/' /root/ea4.orig > /root/ea4.expected
+diff /root/ea4.expected /etc/cpanel/ea4/ea4.conf && pass "ea4.conf exactly as before except the later change (blanks stay \"\", 240 stays a number, maxrequestworkers absent)" || fail "ea4.conf not restored exactly"
+check "no RLimit lines in httpd.conf after rollback 2" test "$(grep -c '^RLimit' /etc/apache2/conf/httpd.conf)" -eq 0
+check "MaxRequestWorkers back to the template default 150" grep -qx 'MaxRequestWorkers 150' /etc/apache2/conf/httpd.conf
 check "later ea4 change kept (keepalivetimeout $(ea keepalivetimeout))" test "$(ea keepalivetimeout)" == 7
 check "our include block removed" bash -c "! grep -q 'k01-memory-guard' /etc/apache2/conf.d/includes/pre_virtualhost_global.conf"
 check "later include line kept" grep -q 'added later by someone else' /etc/apache2/conf.d/includes/pre_virtualhost_global.conf
 check "php2shell-like content kept" grep -q 'LimitRequestBody 12582912' /etc/apache2/conf.d/includes/pre_virtualhost_global.conf
 check "httpd -t OK after rollback 2" httpd -t
 check "httpd active after rollback 2" systemctl is-active -q httpd
+
+step "rollback refuses to report success if httpd.conf still has harden-06 values"
+bash "$H" --yes > /root/apply4.log 2>&1; rc=$?
+check "apply again exit 0" test "$rc" -eq 0
+cp -a /scripts/rebuildhttpdconf /root/rebuild.real
+# a template that keeps emitting our RLimit lines whatever ea4.conf says
+printf '#!/bin/bash\n/root/rebuild.real\necho "RLimitCPU 60 120" >> /etc/apache2/conf/httpd.conf\n' > /scripts/rebuildhttpdconf
+rb3=$(ls -d /root/harden-06-backup_* | tail -1)/rollback.sh
+bash "$rb3" > /root/rollback3.log 2>&1; rc=$?
+grep -E 'INCOMPLETO|RLimit' /root/rollback3.log | head -4
+check "rollback exits non-zero when RLimit survives" test "$rc" -ne 0
+check "rollback says it is incomplete" grep -q 'INCOMPLETO' /root/rollback3.log
+check "rollback does not claim success" bash -c "! grep -q 'Rollback completato' /root/rollback3.log"
+cp -a /root/rebuild.real /scripts/rebuildhttpdconf
+bash "$rb3" > /root/rollback3b.log 2>&1; rc=$?
+check "same rollback succeeds once the template behaves" test "$rc" -eq 0
 
 echo
 echo "RESULT: $FAILS failure(s)"

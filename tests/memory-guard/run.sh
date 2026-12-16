@@ -2,6 +2,8 @@
 # Container test for harden-06-memory-guard.sh: AlmaLinux 8 + systemd + Apache
 # with a thin fake cPanel layer. Needs network (dnf installs earlyoom from EPEL).
 # One stack at a time; container and volumes are removed at the end.
+# earlyoom reads /proc/meminfo, which in a container is the whole Docker VM:
+# the earlyoom step is reliable only on a quiet VM (few other containers).
 # Usage: tests/memory-guard/run.sh [logfile]
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"

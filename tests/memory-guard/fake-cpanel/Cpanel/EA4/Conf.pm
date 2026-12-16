@@ -1,6 +1,7 @@
 package Cpanel::EA4::Conf;
 # TEST DOUBLE of cPanel's Cpanel::EA4::Conf, only for the memory-guard container
-# test. Same public surface used by harden-06 (instance, <attr>([value]), save),
+# test. Same public surface used by harden-06 (instance, <attr>([value]), save,
+# as_hr, save_from_hr),
 # attribute names from
 # https://api.docs.cpanel.net/guides/guide-to-perl/guide-to-perl-in-cpanel-apache-configuration/
 use strict;
@@ -12,7 +13,7 @@ my @ATTRS = qw(
   directoryindex extendedstatus fileetag keepalive keepalivetimeout loglevel
   maxrequestworkers maxkeepaliverequests maxconnectionsperchild maxspareservers
   minspareservers rlimit_cpu_hard rlimit_cpu_soft rlimit_mem_hard rlimit_mem_soft
-  root_options serverlimit serversignature servertokens startservers timeout traceenable
+  root_options serverlimit serversignature servertokens startservers threadsperchild timeout traceenable
 );
 my $instance;
 
@@ -36,6 +37,17 @@ for my $attr (@ATTRS) {
         $self->{c}{$attr} = shift if @_;
         return $self->{c}{$attr};
     };
+}
+
+sub as_hr {
+    my ($self) = @_;
+    return { %{ $self->{c} } };
+}
+
+sub save_from_hr {
+    my ( $self, $hr ) = @_;
+    $self->{c} = { %{$hr} };
+    return $self->save;
 }
 
 sub save {

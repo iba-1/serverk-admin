@@ -56,24 +56,26 @@ done
 HTTPD_MEMORY_LIMIT_MB="${HTTPD_MEMORY_LIMIT_MB:-5120}"   # ≈5 GB su 8: resta RAM per DB/mail/DNS
 APACHE_BASE_MB="${APACHE_BASE_MB:-512}"                  # Apache stesso (processi httpd, cgid)
 PHP_RSS_MB="${PHP_RSS_MB:-50}"                           # php-cgi medio misurato il 15/12
-THREADS_PER_CHILD="${THREADS_PER_CHILD:-25}"             # default EA4 mpm_event
+THREADS_PER_CHILD="${THREADS_PER_CHILD:-}"               # vuoto = letto da httpd.conf (default 25)
+MRW_OVERRIDE="${MAX_REQUEST_WORKERS:-}"
 APACHE_TIMEOUT="${APACHE_TIMEOUT:-60}"
 CGID_SCRIPT_TIMEOUT="${CGID_SCRIPT_TIMEOUT:-60}"
 RLIMIT_MEM_SOFT_MB="${RLIMIT_MEM_SOFT_MB:-768}"          # per singolo processo CGI (spazio virtuale)
 RLIMIT_MEM_HARD_MB="${RLIMIT_MEM_HARD_MB:-1024}"
+PHP_VIRT_OVERHEAD_MB="${PHP_VIRT_OVERHEAD_MB:-300}"      # spazio virtuale di php-cgi oltre memory_limit (stima)
 RLIMIT_CPU_SOFT="${RLIMIT_CPU_SOFT:-60}"                 # secondi di CPU per processo CGI
 RLIMIT_CPU_HARD="${RLIMIT_CPU_HARD:-120}"
 EARLYOOM_MEM_PCT="${EARLYOOM_MEM_PCT:-10}"
-EARLYOOM_SWAP_PCT="${EARLYOOM_SWAP_PCT:-10}"
+EARLYOOM_SWAP_PCT="${EARLYOOM_SWAP_PCT:-50}"             # agire prima di uno swap profondo (thrashing)
 EARLYOOM_PREFER='^php-cgi$'
-EARLYOOM_AVOID='^(mariadbd|mysqld|sshd|exim|dovecot|pdns_server|cpsrvd|lfd|systemd|httpd|crond|chkservd|tailwatchd|init)'
+# earlyoom confronta il nome del processo (comm), es. "cpsrvd (SSL) - " e "lfd - sleeping".
+EARLYOOM_AVOID='^(mariadbd|mysqld|sshd|exim|dovecot|pdns_server|cpsrvd|lfd|clamd|spamd|systemd|httpd|crond|chkservd|tailwatchd|init)'
 
-# MaxRequestWorkers: quante richieste PHP stanno nel limite del cgroup,
-# arrotondato per difetto a un multiplo di ThreadsPerChild (minimo uno).
-if [[ -z "${MAX_REQUEST_WORKERS:-}" ]]; then
-    MAX_REQUEST_WORKERS=$(( (HTTPD_MEMORY_LIMIT_MB - APACHE_BASE_MB) / PHP_RSS_MB / THREADS_PER_CHILD * THREADS_PER_CHILD ))
-    (( MAX_REQUEST_WORKERS >= THREADS_PER_CHILD )) || MAX_REQUEST_WORKERS=$THREADS_PER_CHILD
-fi
+ALLOW_NO_SWAP_ACCOUNTING="${ALLOW_NO_SWAP_ACCOUNTING:-0}"
+CGROUP_ROOT="${CGROUP_ROOT:-/sys/fs/cgroup}"
+PROC_ROOT="${PROC_ROOT:-/proc}"
+SITES_ROOT="${SITES_ROOT:-/home}"
+PHP_INI_GLOBAL=(/opt/cpanel/ea-php*/root/etc/php.ini /opt/alt/php*/etc/php.ini)
 
 EA4_CONF=/etc/cpanel/ea4/ea4.conf
 CPANEL_PERL=/usr/local/cpanel/3rdparty/bin/perl
@@ -154,19 +156,80 @@ ea4_set() {   # attr value attr value ...
         $c->$_($v{$_}) for sort keys %v;
         $c->save;' "$@"
 }
-conf_has() {  # directive value -> la riga esiste nel httpd.conf generato
-    grep -Eq "^[[:space:]]*$1[[:space:]]+$2[[:space:]]*$" "$HTTPD_CONF"
+conf_has() {  # directive "valore [valore]" -> la riga esiste nel httpd.conf generato (spazi qualsiasi)
+    local v="${2// /[[:space:]]+}"
+    grep -Eq "^[[:space:]]*$1[[:space:]]+${v}[[:space:]]*$" "$HTTPD_CONF"
 }
+is_cgroup_v1() { [[ -d "$CGROUP_ROOT/memory" ]]; }
 memcg_dir() {
-    if [[ -d /sys/fs/cgroup/memory ]]; then
-        echo /sys/fs/cgroup/memory/system.slice/httpd.service
+    if is_cgroup_v1; then echo "$CGROUP_ROOT/memory/system.slice/httpd.service"
+    else echo "$CGROUP_ROOT/system.slice/httpd.service"; fi
+}
+# Il processo è nel cgroup di MEMORIA di httpd.service? Se c'è la riga del
+# controller memory (v1, legacy o hybrid) decide solo quella: in hybrid la riga
+# "0::" segue systemd, non la memoria. La riga "0::" vale solo in v2 puro.
+in_httpd_cgroup() {   # pid
+    awk -F: '$2 ~ /(^|,)memory(,|$)/ {m=1; if ($3 ~ /\/httpd\.service$/) f=1}
+             $1 == "0" && $3 ~ /\/httpd\.service$/ {u=1}
+             END {exit !(m ? f : u)}' "$PROC_ROOT/$1/cgroup" 2>/dev/null
+}
+has_cgid() {   # grep -c legge tutto: niente SIGPIPE a httpd con pipefail
+    [[ "$(httpd -M 2>/dev/null | grep -c cgid_module)" -gt 0 ]]
+}
+# Sizing: ThreadsPerChild dal httpd.conf in uso; MaxRequestWorkers = quante
+# richieste PHP stanno nel limite del cgroup, multiplo di ThreadsPerChild.
+compute_sizing() {
+    if [[ -z "$THREADS_PER_CHILD" ]]; then
+        THREADS_PER_CHILD=$(awk '$1 == "ThreadsPerChild" {v = $2} END {print v}' "$HTTPD_CONF" 2>/dev/null)
+        [[ "$THREADS_PER_CHILD" =~ ^[0-9]+$ ]] || THREADS_PER_CHILD=25
+    fi
+    if [[ -n "$MRW_OVERRIDE" ]]; then
+        MAX_REQUEST_WORKERS=$MRW_OVERRIDE
     else
-        echo /sys/fs/cgroup/system.slice/httpd.service
+        MAX_REQUEST_WORKERS=$(( (HTTPD_MEMORY_LIMIT_MB - APACHE_BASE_MB) / PHP_RSS_MB / THREADS_PER_CHILD * THREADS_PER_CHILD ))
+        (( MAX_REQUEST_WORKERS >= THREADS_PER_CHILD )) || MAX_REQUEST_WORKERS=$THREADS_PER_CHILD
     fi
 }
-in_httpd_cgroup() {   # pid
-    awk -F: '($2 ~ /(^|,)memory(,|$)/ || $1 == "0") && $3 ~ /\/httpd\.service$/ {f=1} END{exit !f}' \
-        "/proc/$1/cgroup" 2>/dev/null
+# mpm_event: ServerLimit conta PROCESSI, ognuno con ThreadsPerChild worker.
+serverlimit_ok() {   # serverlimit
+    (( (MAX_REQUEST_WORKERS + THREADS_PER_CHILD - 1) / THREADS_PER_CHILD <= $1 ))
+}
+# Senza swap accounting (v1) il cgroup di Apache può andare in swap invece di
+# essere terminato: si procede solo con ALLOW_NO_SWAP_ACCOUNTING=1.
+swap_accounting_ok() {
+    is_cgroup_v1 || return 0
+    [[ -e "$CGROUP_ROOT/memory/memory.memsw.limit_in_bytes" ]] && return 0
+    [[ "$ALLOW_NO_SWAP_ACCOUNTING" == 1 ]]
+}
+# memory_limit PHP (php.ini globali e per sito) vicino a RLimitMEM: avviso.
+# RLimitMEM limita lo spazio virtuale: oltre a memory_limit servono ~PHP_VIRT_OVERHEAD_MB
+# per interprete, estensioni e librerie.
+check_memory_limits() {
+    local ini ml mlmb n=0
+    while IFS= read -r ini; do
+        [[ -f "$ini" ]] || continue
+        ml=$(awk -F= '/^[[:space:]]*memory_limit[[:space:]]*=/ {v = $2} END {gsub(/[[:space:]"\047]/, "", v); print v}' "$ini")
+        [[ -n "$ml" ]] || continue
+        case "$ml" in
+            -1)            warn "$ini: memory_limit=-1 (illimitato): RLimitMEM ${RLIMIT_MEM_SOFT_MB}M diventa il limite reale"; n=$((n+1)); continue ;;
+            *[Gg])         mlmb=$(( ${ml%[Gg]} * 1024 )) ;;
+            *[Mm])         mlmb=${ml%[Mm]} ;;
+            *[Kk])         mlmb=$(( ${ml%[Kk]} / 1024 )) ;;
+            *[!0-9]*|"")   continue ;;
+            *)             mlmb=$(( ml / 1048576 )) ;;
+        esac
+        if (( mlmb + PHP_VIRT_OVERHEAD_MB > RLIMIT_MEM_SOFT_MB )); then
+            warn "$ini: memory_limit=$ml + ~${PHP_VIRT_OVERHEAD_MB} MB supera RLimitMEM ${RLIMIT_MEM_SOFT_MB}M: richieste pesanti di quel sito possono fallire (valuta RLIMIT_MEM_SOFT_MB)"
+            n=$((n+1))
+        fi
+    done < <(
+        printf '%s\n' "${PHP_INI_GLOBAL[@]}"
+        for d in "$SITES_ROOT"/*/public_html; do
+            [[ -d "$d" ]] && find "$d" -maxdepth 3 \( -name php.ini -o -name .user.ini \) -type f 2>/dev/null
+        done
+    )
+    (( n == 0 )) && ok "memory_limit PHP: nessun valore vicino a RLimitMEM ${RLIMIT_MEM_SOFT_MB}M"
+    return 0
 }
 restore_apache_from_backup() {
     warn "Ripristino ea4.conf e include dal backup..."
@@ -189,7 +252,7 @@ verify_cgroup() {
     want=$(systemctl show httpd -p MemoryLimit --value)
     [[ "$want" =~ ^[0-9]+$ ]] || vfail "MemoryLimit di httpd.service = '$want': nessun limite attivo"
     d=$(memcg_dir)
-    if [[ -d /sys/fs/cgroup/memory ]]; then f="$d/memory.limit_in_bytes"; else f="$d/memory.max"; fi
+    if is_cgroup_v1; then f="$d/memory.limit_in_bytes"; else f="$d/memory.max"; fi
     if ! lim=$(cat "$f" 2>/dev/null); then
         vfail "$f non leggibile: il cgroup di memoria di Apache non esiste"
     elif [[ "$lim" != "$want" ]]; then
@@ -200,10 +263,13 @@ verify_cgroup() {
     if [[ -r "$d/memory.memsw.limit_in_bytes" ]]; then
         local sw; sw=$(cat "$d/memory.memsw.limit_in_bytes")
         if [[ "$sw" == "$lim" ]]; then ok "memory.memsw.limit_in_bytes = limite (niente swap per Apache)"
-        else warn "memory.memsw.limit_in_bytes = $sw (≠ limite): Apache può usare swap"; fi
-    elif [[ -d /sys/fs/cgroup/memory ]]; then
-        warn "memory.memsw.limit_in_bytes assente (kernel senza swap accounting, opzione di boot swapaccount=1):"
-        warn "  oltre il limite Apache può andare in swap invece di essere terminato; earlyoom resta come rete"
+        else vfail "memory.memsw.limit_in_bytes = $sw, atteso $lim: Apache può andare in swap (ExecStartPost del drop-in non applicato?)"; fi
+    elif is_cgroup_v1; then
+        if [[ "$ALLOW_NO_SWAP_ACCOUNTING" == 1 ]]; then
+            warn "memory.memsw.limit_in_bytes assente (niente swap accounting): contenimento parziale, Apache può andare in swap; earlyoom resta come rete"
+        else
+            vfail "memory.memsw.limit_in_bytes assente (niente swap accounting, opzione di boot swapaccount=1): Apache può andare in swap invece di essere terminato. Per accettarlo: ALLOW_NO_SWAP_ACCOUNTING=1"
+        fi
     fi
     master=$(cat "$HTTPD_PIDFILE" 2>/dev/null || true)
     if [[ -z "$master" ]] || ! in_httpd_cgroup "$master"; then
@@ -217,8 +283,8 @@ verify_cgroup() {
         p=${queue[0]}; queue=("${queue[@]:1}")
         for c in ${kids[$p]:-}; do
             queue+=("$c"); n=$((n + 1))
-            [[ -r "/proc/$c/cgroup" ]] || continue
-            in_httpd_cgroup "$c" || outside+=" $c($(cat "/proc/$c/comm" 2>/dev/null))"
+            [[ -r "$PROC_ROOT/$c/cgroup" ]] || continue
+            in_httpd_cgroup "$c" || outside+=" $c($(cat "$PROC_ROOT/$c/comm" 2>/dev/null))"
         done
     done
     if [[ -n "$outside" ]]; then vfail "processi figli di Apache fuori dal cgroup:$outside"
@@ -231,7 +297,7 @@ verify_php_cgi() {
     local seen=0 outside="" p i
     for (( i = 0; i < VERIFY_PHP_WAIT; i++ )); do
         for p in $(pgrep -x php-cgi || true); do
-            [[ -r "/proc/$p/cgroup" ]] || continue
+            [[ -r "$PROC_ROOT/$p/cgroup" ]] || continue
             seen=$((seen + 1))
             in_httpd_cgroup "$p" || [[ " $outside " == *" $p "* ]] || outside+=" $p"
         done
@@ -261,6 +327,9 @@ verify_guard() {
     return $(( VERIFY_FAILS > 0 ))
 }
 
+# Caricato con "source" (test unitari): solo le funzioni, niente MAIN.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
+
 # =============================================================================
 # MAIN
 # =============================================================================
@@ -281,11 +350,11 @@ ok "cPanel: trovato"
 [[ -x "$REBUILD" ]] || die "$REBUILD non trovato"
 systemctl cat httpd >/dev/null 2>&1 || die "httpd.service non trovato in systemd"
 ok "httpd.service: $(systemctl show httpd -p Type --value), PIDFile $(systemctl show httpd -p PIDFile --value)"
-CG_TYPE=$(stat -fc %T /sys/fs/cgroup 2>/dev/null || echo "?")
+CG_TYPE=$(stat -fc %T "$CGROUP_ROOT" 2>/dev/null || echo "?")
 if [[ "$CG_TYPE" == cgroup2fs ]]; then CG_VER=v2; else CG_VER=v1; fi
 ok "cgroup: $CG_VER ($CG_TYPE), $(systemctl --version | head -1)"
 command -v httpd >/dev/null || die "httpd non nel PATH"
-if httpd -M 2>/dev/null | grep -q cgid_module; then ok "mod_cgid: caricato"; else warn "mod_cgid non caricato: CGIDScriptTimeout non avrà effetto"; fi
+if has_cgid; then ok "mod_cgid: caricato"; else warn "mod_cgid non caricato: CGIDScriptTimeout non avrà effetto"; fi
 
 MEM_TOTAL_MB=$(( $(awk '/^MemTotal/{print $2}' /proc/meminfo) / 1024 ))
 (( HTTPD_MEMORY_LIMIT_MB < MEM_TOTAL_MB )) || die "HTTPD_MEMORY_LIMIT_MB=$HTTPD_MEMORY_LIMIT_MB >= RAM totale ($MEM_TOTAL_MB MB)"
@@ -302,29 +371,18 @@ prev_backup=$(ls -d /root/harden-06-backup_* 2>/dev/null | head -1 || true)
 [[ -n "$prev_backup" ]] && warn "Esiste già $prev_backup: per tornare allo stato originale usa il rollback.sh del backup PIÙ VECCHIO"
 CUR=$(ea4_get timeout maxrequestworkers serverlimit rlimit_mem_soft rlimit_mem_hard rlimit_cpu_soft rlimit_cpu_hard)
 echo "$CUR" | sed 's/^/    ea4: /'
-SERVERLIMIT=$(echo "$CUR" | awk -F= '$1=="serverlimit"{print $2}')
-if [[ -n "$SERVERLIMIT" ]] && (( MAX_REQUEST_WORKERS > SERVERLIMIT )); then
-    die "MaxRequestWorkers $MAX_REQUEST_WORKERS > ServerLimit $SERVERLIMIT (cPanel non lo accetta)"
+compute_sizing
+SERVERLIMIT=$(awk '$1 == "ServerLimit" {v = $2} END {print v}' "$HTTPD_CONF" 2>/dev/null)
+[[ -n "$SERVERLIMIT" ]] || SERVERLIMIT=$(echo "$CUR" | awk -F= '$1=="serverlimit"{print $2}')
+info "ThreadsPerChild: $THREADS_PER_CHILD, ServerLimit: ${SERVERLIMIT:-?}"
+if [[ -n "$SERVERLIMIT" ]] && ! serverlimit_ok "$SERVERLIMIT"; then
+    die "MaxRequestWorkers $MAX_REQUEST_WORKERS richiede più di ServerLimit $SERVERLIMIT processi da $THREADS_PER_CHILD thread"
 fi
 info "Limite memoria httpd.service attuale: $(systemctl show httpd -p MemoryLimit --value)"
 info "RAM totale: $MEM_TOTAL_MB MB — php-cgi in esecuzione: $(pgrep -c -x php-cgi || true)"
 if rpm -q earlyoom >/dev/null 2>&1; then info "earlyoom: installato ($(systemctl is-active earlyoom 2>/dev/null || true))"; else info "earlyoom: non installato"; fi
 
-# Un memory_limit PHP più alto di RLimitMEM farebbe morire script legittimi.
-# (Controlla solo i php.ini globali: php.ini/.user.ini per account non sono letti.)
-for ini in /opt/cpanel/ea-php*/root/etc/php.ini /opt/alt/php*/etc/php.ini; do
-    [[ -f "$ini" ]] || continue
-    ml=$(awk -F= '/^[[:space:]]*memory_limit/{gsub(/[[:space:]]/,"",$2); print $2}' "$ini" | tail -1)
-    case "$ml" in
-        *[Mm]) mlmb=${ml%[Mm]} ;;
-        *[Gg]) mlmb=$(( ${ml%[Gg]} * 1024 )) ;;
-        -1)    warn "$ini: memory_limit=-1 (illimitato): RLimitMEM ${RLIMIT_MEM_SOFT_MB}M diventa il limite reale"; continue ;;
-        *)     continue ;;
-    esac
-    if (( mlmb + 256 > RLIMIT_MEM_SOFT_MB )); then
-        warn "$ini: memory_limit=$ml vicino o sopra RLimitMEM ${RLIMIT_MEM_SOFT_MB}M: valuta RLIMIT_MEM_SOFT_MB più alto"
-    fi
-done
+check_memory_limits
 
 echo ""
 echo -e "${BOLD}Valori che verranno applicati:${NC}"
@@ -385,10 +443,19 @@ if confirm_phase; then
         echo "EARLYOOM_WAS_ACTIVE=$(systemctl is-active -q earlyoom 2>/dev/null && echo 1 || echo 0)"
         echo "CPANEL_PERL=$CPANEL_PERL"
         echo "MARK=$MARK"
+        echo "HTTPD_CONF=$HTTPD_CONF"
+        # valori che harden-06 applicherà: il rollback controlla che spariscano
+        echo "APPLIED_DIRECTIVES=\"Timeout $APACHE_TIMEOUT|MaxRequestWorkers $MAX_REQUEST_WORKERS|RLimitMEM $RLIMIT_MEM_SOFT $RLIMIT_MEM_HARD|RLimitCPU $RLIMIT_CPU_SOFT $RLIMIT_CPU_HARD\""
     } > "$BACKUP_DIR/state.env"
-    # valori ea4 precedenti, per un rollback mirato se ea4.conf cambia dopo
-    ea4_get timeout maxrequestworkers rlimit_mem_soft rlimit_mem_hard rlimit_cpu_soft rlimit_cpu_hard \
-        > "$BACKUP_DIR/ea4-previous.txt"
+    # Voci ea4.conf precedenti ESATTE, lette dal file (sola lettura): valore con il
+    # suo tipo (240 numero, "" stringa vuota) oppure chiave assente. Servono al
+    # rollback mirato se ea4.conf viene modificato dopo harden-06.
+    "$CPANEL_PERL" -MJSON::PP -e '
+        local $/; open my $f, "<", shift or die "ea4.conf: $!"; my $h = JSON::PP::decode_json(<$f>);
+        my %out = map { $_ => (exists $h->{$_} ? { v => $h->{$_} } : { absent => 1 }) } @ARGV;
+        print JSON::PP->new->canonical->encode(\%out), "\n";' \
+        "$EA4_CONF" timeout maxrequestworkers rlimit_mem_soft rlimit_mem_hard rlimit_cpu_soft rlimit_cpu_hard \
+        > "$BACKUP_DIR/ea4-previous.json"
 
     cat > "$BACKUP_DIR/rollback.sh" <<'ROLLBACK_EOF'
 #!/usr/bin/env bash
@@ -434,12 +501,17 @@ echo "  ✓ Drop-in httpd.service rimosso"
 # si annullano solo le nostre modifiche, per non perdere le sue.
 sha() { sha256sum "$1" 2>/dev/null | awk '{print $1}'; }
 if [[ -n "${APPLIED_EA4_SHA:-}" && "$(sha "$EA4_CONF")" != "$APPLIED_EA4_SHA" ]]; then
-    echo "  ⚠ $EA4_CONF modificato dopo harden-06: ripristino solo i valori che aveva cambiato"
-    args=()
-    while IFS='=' read -r k v; do [[ -n "$v" ]] && args+=("$k" "$v"); done < "$B/ea4-previous.txt"
-    "$CPANEL_PERL" -I/usr/local/cpanel -MCpanel::EA4::Conf -e '
-        my $c = Cpanel::EA4::Conf->instance; my %v = @ARGV;
-        $c->$_($v{$_}) for sort keys %v; $c->save;' "${args[@]}"
+    echo "  ⚠ $EA4_CONF modificato dopo harden-06: ripristino solo le voci che aveva cambiato"
+    # Voce per voce com'era: stesso valore e tipo, oppure chiave rimossa se non
+    # c'era. as_hr/save_from_hr (API Cpanel::EA4::Conf) evitano i setter, che
+    # potrebbero rifiutare un valore vuoto.
+    "$CPANEL_PERL" -I/usr/local/cpanel -MCpanel::EA4::Conf -MJSON::PP -e '
+        local $/; open my $f, "<", shift or die "ea4-previous.json: $!"; my $prev = JSON::PP::decode_json(<$f>);
+        my $c = Cpanel::EA4::Conf->instance; my $h = $c->as_hr;
+        for my $k (sort keys %$prev) {
+            if ($prev->{$k}{absent}) { delete $h->{$k} } else { $h->{$k} = $prev->{$k}{v} }
+        }
+        $c->save_from_hr($h);' "$B/ea4-previous.json"
 else
     cp -a "$B/ea4.conf" "$EA4_CONF"
 fi
@@ -457,6 +529,26 @@ systemctl restart httpd
 systemctl is-active -q httpd
 echo "  ✓ ea4.conf e include ripristinati, httpd.conf rigenerato, Apache riavviato"
 echo "  MemoryLimit httpd.service ora: $(systemctl show httpd -p MemoryLimit --value)"
+
+# 4. Controllo: nessun valore applicato da harden-06 deve restare nel httpd.conf
+# generato (a meno che ci fosse già prima). Il template cPanel decide cosa
+# emettere, quindi si guarda il risultato, non solo ea4.conf.
+norm() { sed -E 's/^[[:space:]]+//; s/[[:space:]]+/ /g; s/ $//' "$1" 2>/dev/null; }
+left=""
+IFS='|' read -ra applied <<< "$APPLIED_DIRECTIVES"
+for d in "${applied[@]}"; do
+    if norm "$HTTPD_CONF" | grep -qxF "$d" && ! norm "$B/httpd.conf.reference" | grep -qxF "$d"; then
+        left+="    $d"$'\n'
+    fi
+done
+grep -q "BEGIN $MARK" "$INCLUDE_FILE" 2>/dev/null && left+="    blocco $MARK in $INCLUDE_FILE"$'\n'
+if [[ -n "$left" ]]; then
+    echo "  ✗ ROLLBACK INCOMPLETO: in $HTTPD_CONF restano valori di harden-06:"
+    printf '%s' "$left"
+    echo "    Correggi da WHM (Global Configuration / Memory Usage Restrictions), poi $REBUILD e riavvia Apache."
+    exit 1
+fi
+echo "  ✓ httpd.conf senza valori di harden-06"
 echo "=== Rollback completato ==="
 ROLLBACK_EOF
     chmod 700 "$BACKUP_DIR/rollback.sh"
@@ -464,6 +556,8 @@ ROLLBACK_EOF
     ok "Backup in $BACKUP_DIR"
     ok "Rollback: bash $BACKUP_DIR/rollback.sh"
 fi
+
+umask 022   # il backup è privato (077), i file di configurazione scritti dopo no
 
 require_backup() {
     [[ $BACKUP_DONE -eq 1 ]] || { warn "Fase saltata: serve prima il backup (fase 0)"; return 1; }
@@ -510,6 +604,7 @@ EOF
     grep -q "$(basename "$INCLUDE_FILE")" "$HTTPD_CONF" || missing+=" include"
     if [[ -n "$missing" ]]; then
         restore_apache_from_backup
+        [[ "$missing" == *RLimit* ]] && warn "Su serverk01 (16/12) rlimit_cpu_soft=240 con rlimit_cpu_hard vuoto non produceva nessuna riga RLimitCPU: il template cPanel sembra emetterle solo con soft E hard impostati. Controlla le righe RLimit del httpd.conf generato."
         die "Dopo $REBUILD httpd.conf non contiene:$missing (ripristinato)"
     fi
     ok "httpd.conf rigenerato con i nuovi valori"
@@ -542,6 +637,9 @@ will_do \
     "Verifica: master Apache e tutti i processi httpd nel cgroup, limite attivo"
 
 if confirm_phase && require_backup; then
+    if ! swap_accounting_ok; then
+        die "cgroup v1 senza swap accounting ($CGROUP_ROOT/memory/memory.memsw.limit_in_bytes assente): il limite non impedirebbe lo swap di Apache. Abilita swapaccount=1 oppure rilancia con ALLOW_NO_SWAP_ACCOUNTING=1 (contenimento parziale)"
+    fi
     mkdir -p "$DROPIN_DIR"
     cat > "$DROPIN" <<EOF
 # harden-06-memory-guard.sh — non modificare a mano (rollback: $BACKUP_DIR/rollback.sh)

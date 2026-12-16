@@ -87,7 +87,7 @@ EARLYOOM_DEFAULTS=/etc/default/earlyoom
 MARK=k01-memory-guard
 
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
-BACKUP_DIR="/root/harden-06-backup_${TIMESTAMP}"
+BACKUP_DIR="/root/harden-06-backup_${TIMESTAMP}_$$"   # $$: due run nello stesso secondo non condividono il backup
 LOG_FILE="/root/harden-06-memory-guard_${TIMESTAMP}.log"
 [[ $DRY_RUN -eq 1 || $VERIFY_ONLY -eq 1 ]] && LOG_FILE=/dev/null
 VERIFY_PHP_WAIT="${VERIFY_PHP_WAIT:-30}"   # secondi di attesa per vedere almeno un php-cgi
@@ -95,6 +95,9 @@ VERIFY_PHP_WAIT="${VERIFY_PHP_WAIT:-30}"   # secondi di attesa per vedere almeno
 LIMIT_BYTES=$(( HTTPD_MEMORY_LIMIT_MB * 1048576 ))
 RLIMIT_MEM_SOFT=$(( RLIMIT_MEM_SOFT_MB * 1048576 ))
 RLIMIT_MEM_HARD=$(( RLIMIT_MEM_HARD_MB * 1048576 ))
+if (( RLIMIT_MEM_SOFT_MB > RLIMIT_MEM_HARD_MB || RLIMIT_CPU_SOFT > RLIMIT_CPU_HARD )); then
+    echo "RLIMIT_*_SOFT deve essere <= RLIMIT_*_HARD"; exit 1
+fi
 
 # -- UI (stesso stile di harden-01) ------------------------------------------------
 
@@ -292,6 +295,8 @@ fi
 
 echo ""
 echo -e "${BOLD}Stato attuale:${NC}"
+prev_backup=$(ls -d /root/harden-06-backup_* 2>/dev/null | head -1 || true)
+[[ -n "$prev_backup" ]] && warn "Esiste già $prev_backup: per tornare allo stato originale usa il rollback.sh del backup PIÙ VECCHIO"
 CUR=$(ea4_get timeout maxrequestworkers serverlimit rlimit_mem_soft rlimit_mem_hard rlimit_cpu_soft rlimit_cpu_hard)
 echo "$CUR" | sed 's/^/    ea4: /'
 SERVERLIMIT=$(echo "$CUR" | awk -F= '$1=="serverlimit"{print $2}')
@@ -303,12 +308,14 @@ info "RAM totale: $MEM_TOTAL_MB MB — php-cgi in esecuzione: $(pgrep -c -x php-
 if rpm -q earlyoom >/dev/null 2>&1; then info "earlyoom: installato ($(systemctl is-active earlyoom 2>/dev/null || true))"; else info "earlyoom: non installato"; fi
 
 # Un memory_limit PHP più alto di RLimitMEM farebbe morire script legittimi.
-for ini in /opt/cpanel/ea-php*/root/etc/php.ini; do
+# (Controlla solo i php.ini globali: php.ini/.user.ini per account non sono letti.)
+for ini in /opt/cpanel/ea-php*/root/etc/php.ini /opt/alt/php*/etc/php.ini; do
     [[ -f "$ini" ]] || continue
     ml=$(awk -F= '/^[[:space:]]*memory_limit/{gsub(/[[:space:]]/,"",$2); print $2}' "$ini" | tail -1)
     case "$ml" in
         *[Mm]) mlmb=${ml%[Mm]} ;;
         *[Gg]) mlmb=$(( ${ml%[Gg]} * 1024 )) ;;
+        -1)    warn "$ini: memory_limit=-1 (illimitato): RLimitMEM ${RLIMIT_MEM_SOFT_MB}M diventa il limite reale"; continue ;;
         *)     continue ;;
     esac
     if (( mlmb + 256 > RLIMIT_MEM_SOFT_MB )); then
@@ -373,7 +380,12 @@ if confirm_phase; then
         echo "EARLYOOM_WAS_INSTALLED=$(rpm -q earlyoom >/dev/null 2>&1 && echo 1 || echo 0)"
         echo "EARLYOOM_WAS_ENABLED=$(systemctl is-enabled -q earlyoom 2>/dev/null && echo 1 || echo 0)"
         echo "EARLYOOM_WAS_ACTIVE=$(systemctl is-active -q earlyoom 2>/dev/null && echo 1 || echo 0)"
+        echo "CPANEL_PERL=$CPANEL_PERL"
+        echo "MARK=$MARK"
     } > "$BACKUP_DIR/state.env"
+    # valori ea4 precedenti, per un rollback mirato se ea4.conf cambia dopo
+    ea4_get timeout maxrequestworkers rlimit_mem_soft rlimit_mem_hard rlimit_cpu_soft rlimit_cpu_hard \
+        > "$BACKUP_DIR/ea4-previous.txt"
 
     cat > "$BACKUP_DIR/rollback.sh" <<'ROLLBACK_EOF'
 #!/usr/bin/env bash
@@ -414,8 +426,28 @@ systemctl daemon-reload
 echo "  ✓ Drop-in httpd.service rimosso"
 
 # 3. configurazione Apache (cPanel)
-cp -a "$B/ea4.conf" "$EA4_CONF"
-if [[ -f "$B/include.conf" ]]; then cp -a "$B/include.conf" "$INCLUDE_FILE"; else rm -f "$INCLUDE_FILE"; fi
+# Se i file non sono cambiati dopo harden-06 si rimette la copia del backup
+# (identica byte per byte). Se qualcuno li ha modificati dopo (WHM, php2shell...)
+# si annullano solo le nostre modifiche, per non perdere le sue.
+sha() { sha256sum "$1" 2>/dev/null | awk '{print $1}'; }
+if [[ -n "${APPLIED_EA4_SHA:-}" && "$(sha "$EA4_CONF")" != "$APPLIED_EA4_SHA" ]]; then
+    echo "  ⚠ $EA4_CONF modificato dopo harden-06: ripristino solo i valori che aveva cambiato"
+    args=()
+    while IFS='=' read -r k v; do [[ -n "$v" ]] && args+=("$k" "$v"); done < "$B/ea4-previous.txt"
+    "$CPANEL_PERL" -I/usr/local/cpanel -MCpanel::EA4::Conf -e '
+        my $c = Cpanel::EA4::Conf->instance; my %v = @ARGV;
+        $c->$_($v{$_}) for sort keys %v; $c->save;' "${args[@]}"
+else
+    cp -a "$B/ea4.conf" "$EA4_CONF"
+fi
+if [[ -n "${APPLIED_INC_SHA:-}" && "$(sha "$INCLUDE_FILE")" != "$APPLIED_INC_SHA" ]]; then
+    echo "  ⚠ $INCLUDE_FILE modificato dopo harden-06: tolgo solo il blocco $MARK"
+    sed -i "/^# BEGIN $MARK/,/^# END $MARK/d" "$INCLUDE_FILE"
+elif [[ -f "$B/include.conf" ]]; then
+    cp -a "$B/include.conf" "$INCLUDE_FILE"
+else
+    rm -f "$INCLUDE_FILE"
+fi
 "$REBUILD" >/dev/null
 httpd -t
 systemctl restart httpd
@@ -487,6 +519,10 @@ EOF
     systemctl restart httpd
     systemctl is-active -q httpd || { restore_apache_from_backup; die "Apache non riparte (ripristinato)"; }
     ok "Apache riavviato"
+    {
+        echo "APPLIED_EA4_SHA=$(sha256sum "$EA4_CONF" | awk '{print $1}')"
+        echo "APPLIED_INC_SHA=$(sha256sum "$INCLUDE_FILE" | awk '{print $1}')"
+    } >> "$BACKUP_DIR/state.env"
     undo_hint "bash $BACKUP_DIR/rollback.sh   # rollback completo"
 fi
 
@@ -520,10 +556,11 @@ EOF
     chmod 644 "$DROPIN"
     systemctl daemon-reload
     ok "Drop-in scritto, daemon-reload fatto"
-    httpd -t >/dev/null 2>&1 || die "httpd -t fallito prima del restart"
+    undo_dropin() { rm -f "$DROPIN"; systemctl daemon-reload; systemctl restart httpd || true; }
+    httpd -t >/dev/null 2>&1 || { undo_dropin; die "httpd -t fallito prima del restart (drop-in rimosso)"; }
     systemctl restart httpd
     if ! systemctl is-active -q httpd; then
-        rm -f "$DROPIN"; systemctl daemon-reload; systemctl restart httpd || true
+        undo_dropin
         die "Apache non riparte con il drop-in (drop-in rimosso)"
     fi
     ok "Apache riavviato"
@@ -532,7 +569,10 @@ EOF
         || die "systemd non riporta MemoryLimit=$LIMIT_BYTES per httpd.service"
     VERIFY_FAILS=0
     verify_cgroup
-    (( VERIFY_FAILS == 0 )) || die "Contenimento NON attivo (vedi sopra). Rollback: bash $BACKUP_DIR/rollback.sh"
+    if (( VERIFY_FAILS > 0 )); then
+        undo_dropin
+        die "Contenimento NON attivo (vedi sopra): drop-in rimosso, Apache riavviato senza limite. Fase 1 resta applicata; rollback completo: bash $BACKUP_DIR/rollback.sh"
+    fi
     undo_hint "rm -f $DROPIN && systemctl daemon-reload && systemctl restart httpd"
 fi
 

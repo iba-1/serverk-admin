@@ -58,7 +58,7 @@ die()  { echo -e "${RED}  ✗ $1${NC}"; exit 1; }
 echo -e "${BOLD}━━ Installazione k01-healthcheck ━━${NC}"
 [[ $DRY_RUN -eq 1 ]] && echo -e "  ${YELLOW}Modalità DRY-RUN — nessuna modifica verrà applicata.${NC}"
 [[ -n "$ROOT" || $EUID -eq 0 ]] || die "Devi eseguire come root"
-[[ -f "$SRC_SCRIPT" ]] || die "Non trovo $SRC_SCRIPT (esegui dalla cartella monitor/ del repo)"
+[[ -f "$SRC_SCRIPT" ]] || die "Non trovo $SRC_SCRIPT: copia sul server l'intera cartella monitor/ del repo"
 if [[ -z "$ROOT" ]]; then
     for c in curl flock /usr/sbin/sendmail; do
         command -v "$c" >/dev/null 2>&1 || die "Comando mancante: $c"

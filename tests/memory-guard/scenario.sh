@@ -146,6 +146,24 @@ diff <(echo "$before") <(echo "$after") && pass "files byte-identical, earlyoom 
 check "httpd -t OK after rollback" httpd -t
 check "httpd active after rollback" systemctl is-active -q httpd
 
+step "rollback keeps changes made after harden-06 (WHM, other includes)"
+bash "$H" --yes > /root/apply3.log 2>&1; rc=$?
+check "apply again exit 0" test "$rc" -eq 0
+perl -I/usr/local/cpanel -MCpanel::EA4::Conf -e '$c=Cpanel::EA4::Conf->instance; $c->keepalivetimeout(7); $c->save'
+echo "# added later by someone else" >> /etc/apache2/conf.d/includes/pre_virtualhost_global.conf
+rb2=$(ls -d /root/harden-06-backup_* | tail -1)/rollback.sh
+bash "$rb2" > /root/rollback2.log 2>&1; rc=$?
+grep '⚠' /root/rollback2.log
+ea() { perl -MJSON::PP -e 'local $/; open my $f,"<",$ARGV[0]; print decode_json(<$f>)->{$ARGV[1]}' /etc/cpanel/ea4/ea4.conf "$1"; }
+check "rollback 2 exit 0" test "$rc" -eq 0
+check "our ea4 values reverted (timeout $(ea timeout), workers $(ea maxrequestworkers))" test "$(ea timeout):$(ea maxrequestworkers)" == "300:150"
+check "later ea4 change kept (keepalivetimeout $(ea keepalivetimeout))" test "$(ea keepalivetimeout)" == 7
+check "our include block removed" bash -c "! grep -q 'k01-memory-guard' /etc/apache2/conf.d/includes/pre_virtualhost_global.conf"
+check "later include line kept" grep -q 'added later by someone else' /etc/apache2/conf.d/includes/pre_virtualhost_global.conf
+check "php2shell-like content kept" grep -q 'LimitRequestBody 12582912' /etc/apache2/conf.d/includes/pre_virtualhost_global.conf
+check "httpd -t OK after rollback 2" httpd -t
+check "httpd active after rollback 2" systemctl is-active -q httpd
+
 echo
 echo "RESULT: $FAILS failure(s)"
 exit $(( FAILS > 0 ))

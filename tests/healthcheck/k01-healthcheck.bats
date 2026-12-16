@@ -307,6 +307,19 @@ EOF
     tail -1 "$FAKE_JOURNAL_ARGS" | grep -q -- "--since @1000000"
 }
 
+@test "earlyoom startup lines (thresholds) are not reported as kills" {
+    # real earlyoom 1.6.2 startup output, captured in the container test
+    cat > "$FAKE_JOURNAL" <<'EOF'
+earlyoom 1.6.2
+mem total: 7937 MiB, swap total:    0 MiB
+sending SIGTERM when mem <= 10.00% and swap <= 10.00%,
+        SIGKILL when mem <=  5.00% and swap <=  5.00%
+Preferring to kill process names that match regex '^php-cgi$'
+EOF
+    run_hc
+    [ "$(mails)" -eq 0 ]
+}
+
 @test "Apache cgroup OOM kills: baseline silent, increase mails once" {
     mkdir -p "$T/memcg"
     printf 'oom_kill_disable 0\nunder_oom 0\noom_kill 4\n' > "$T/memcg/memory.oom_control"

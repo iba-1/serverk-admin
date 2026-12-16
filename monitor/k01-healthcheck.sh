@@ -225,7 +225,7 @@ fi
 if [[ "$MODE" == run ]] && command -v journalctl >/dev/null 2>&1; then
     since="${ST[journal_since]:-$(( NOW - 120 ))}"
     kills=$(journalctl -u earlyoom --since "@$since" --until "@$NOW" -o cat --no-pager -q 2>/dev/null \
-        | grep 'sending SIG' || true)
+        | grep -E 'sending SIG[A-Z]+ to process' || true)   # non le righe di avvio con le soglie
     if [[ -z "$kills" ]] || send_mail "earlyoom ha terminato processi" \
 "earlyoom è intervenuto perché RAM e swap erano quasi esaurite:
 

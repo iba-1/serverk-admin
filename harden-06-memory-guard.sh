@@ -62,7 +62,9 @@ APACHE_TIMEOUT="${APACHE_TIMEOUT:-60}"
 CGID_SCRIPT_TIMEOUT="${CGID_SCRIPT_TIMEOUT:-60}"
 RLIMIT_MEM_SOFT_MB="${RLIMIT_MEM_SOFT_MB:-768}"          # per singolo processo CGI (spazio virtuale)
 RLIMIT_MEM_HARD_MB="${RLIMIT_MEM_HARD_MB:-1024}"
-PHP_VIRT_OVERHEAD_MB="${PHP_VIRT_OVERHEAD_MB:-300}"      # spazio virtuale di php-cgi oltre memory_limit (stima)
+# Spazio virtuale (VSZ) di un php-cgi a riposo, oltre al suo memory_limit:
+# misurato su serverk01 il 16/12/2026, 403-405 MB (RSS ~41 MB).
+PHP_VIRT_OVERHEAD_MB="${PHP_VIRT_OVERHEAD_MB:-400}"
 RLIMIT_CPU_SOFT="${RLIMIT_CPU_SOFT:-60}"                 # secondi di CPU per processo CGI
 RLIMIT_CPU_HARD="${RLIMIT_CPU_HARD:-120}"
 EARLYOOM_MEM_PCT="${EARLYOOM_MEM_PCT:-10}"
@@ -205,18 +207,26 @@ swap_accounting_ok() {
 # RLimitMEM limita lo spazio virtuale: oltre a memory_limit servono ~PHP_VIRT_OVERHEAD_MB
 # per interprete, estensioni e librerie.
 check_memory_limits() {
-    local ini ml mlmb n=0
+    local ini ml mlmb num n=0
     while IFS= read -r ini; do
         [[ -f "$ini" ]] || continue
         ml=$(awk -F= '/^[[:space:]]*memory_limit[[:space:]]*=/ {v = $2} END {gsub(/[[:space:]"\047]/, "", v); print v}' "$ini")
         [[ -n "$ml" ]] || continue
-        case "$ml" in
-            -1)            warn "$ini: memory_limit=-1 (illimitato): RLimitMEM ${RLIMIT_MEM_SOFT_MB}M diventa il limite reale"; n=$((n+1)); continue ;;
-            *[Gg])         mlmb=$(( ${ml%[Gg]} * 1024 )) ;;
-            *[Mm])         mlmb=${ml%[Mm]} ;;
-            *[Kk])         mlmb=$(( ${ml%[Kk]} / 1024 )) ;;
-            *[!0-9]*|"")   continue ;;
-            *)             mlmb=$(( ml / 1048576 )) ;;
+        # I file per sito li scrivono gli utenti dei siti e questo script gira come
+        # root: il valore NON deve mai arrivare grezzo a $(( )) o (( )), che in bash
+        # eseguirebbe ad es. "x[$(comando)]". Solo -1 o cifre (max 15) + K/M/G.
+        if [[ "$ml" == -1 ]]; then
+            warn "$ini: memory_limit=-1 (illimitato): RLimitMEM ${RLIMIT_MEM_SOFT_MB}M diventa il limite reale"; n=$((n+1)); continue
+        fi
+        if ! [[ "$ml" =~ ^([0-9]{1,15})([KkMmGg]?)$ ]]; then
+            warn "$ini: memory_limit non riconosciuto (ignorato): ${ml:0:40}"; continue
+        fi
+        num=$(( 10#${BASH_REMATCH[1]} ))
+        case "${BASH_REMATCH[2]}" in
+            [Gg]) mlmb=$(( num * 1024 )) ;;
+            [Mm]) mlmb=$num ;;
+            [Kk]) mlmb=$(( num / 1024 )) ;;
+            *)    mlmb=$(( num / 1048576 )) ;;
         esac
         if (( mlmb + PHP_VIRT_OVERHEAD_MB > RLIMIT_MEM_SOFT_MB )); then
             warn "$ini: memory_limit=$ml + ~${PHP_VIRT_OVERHEAD_MB} MB supera RLimitMEM ${RLIMIT_MEM_SOFT_MB}M: richieste pesanti di quel sito possono fallire (valuta RLIMIT_MEM_SOFT_MB)"

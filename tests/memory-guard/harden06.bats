@@ -184,6 +184,33 @@ h6() {
     [[ "$output" != *"u3/"* ]]
 }
 
+@test "PHP virtual overhead defaults to the measured 400 MB: 368M fits RLimitMEM 768, 369M warns" {
+    S="$T/home"
+    mkdir -p "$S/a/public_html" "$S/b/public_html"
+    echo "memory_limit = 368M" > "$S/a/public_html/php.ini"
+    echo "memory_limit = 369M" > "$S/b/public_html/php.ini"
+    h6 "PHP_INI_GLOBAL=(); SITES_ROOT='$S'; echo overhead=\$PHP_VIRT_OVERHEAD_MB; check_memory_limits"
+    [[ "$output" == *"overhead=400"* ]]
+    [[ "$output" == *"b/public_html/php.ini"* ]]
+    [[ "$output" != *"a/public_html/php.ini"* ]]
+}
+
+@test "memory_limit pre-flight never evaluates file content (site users write .user.ini; we run as root)" {
+    S="$T/home"
+    mkdir -p "$S/evil/public_html" "$S/ok/public_html"
+    printf 'memory_limit = x[$(touch${IFS}%s/pwned-m)]M\n' "$T" > "$S/evil/public_html/.user.ini"
+    printf 'memory_limit = y[$(touch${IFS}%s/pwned-g)]G\n' "$T" > "$S/evil/public_html/php.ini"
+    mkdir -p "$S/evil2/public_html"
+    printf 'memory_limit = z[$(touch${IFS}%s/pwned-b)]\n' "$T" > "$S/evil2/public_html/php.ini"
+    echo "memory_limit = 0x7fffffff" > "$S/ok/public_html/php.ini"
+    h6 "PHP_INI_GLOBAL=(); SITES_ROOT='$S'; check_memory_limits; echo rc=\$?"
+    [ ! -e "$T/pwned-m" ]
+    [ ! -e "$T/pwned-g" ]
+    [ ! -e "$T/pwned-b" ]
+    [[ "$output" == *"rc=0"* ]]
+    [[ "$output" == *"evil/public_html/.user.ini"*"non riconosciuto"* ]]
+}
+
 # --- N-4: module detection must not depend on a SIGPIPE race -------------------------------
 
 @test "mod_cgid detected even when httpd -M prints a lot after it" {

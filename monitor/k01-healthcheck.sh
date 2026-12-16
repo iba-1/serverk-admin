@@ -37,6 +37,7 @@ PROC_ROOT="${K01_PROC_ROOT:-/proc}"
 MAIL_CMD="${K01_MAIL_CMD:-/usr/sbin/sendmail -t -oi}"
 GUARD_DROPIN="${K01_GUARD_DROPIN:-/etc/systemd/system/httpd.service.d/k01-memory-guard.conf}"
 HTTPD_PIDFILE="${K01_HTTPD_PIDFILE:-/run/apache2/httpd.pid}"
+HTTPD_CONF="${K01_HTTPD_CONF:-/etc/apache2/conf/httpd.conf}"
 if [[ -n "${K01_HTTPD_MEMCG_DIR:-}" ]]; then
     HTTPD_MEMCG_DIR="$K01_HTTPD_MEMCG_DIR"
 elif [[ -d /sys/fs/cgroup/memory/system.slice/httpd.service ]]; then
@@ -80,8 +81,14 @@ PROBE_FAILS="${PROBE_FAILS:-3}"
 MEM_AVAIL_MIN_PCT="${MEM_AVAIL_MIN_PCT:-10}"
 SWAP_USED_MAX_PCT="${SWAP_USED_MAX_PCT:-50}"
 LOAD1_MAX="${LOAD1_MAX:-$(( $(nproc 2>/dev/null || echo 6) * 3 ))}"
-PHPCGI_MAX="${PHPCGI_MAX:-100}"
+# Default: 80% di MaxRequestWorkers (con harden-06: 75 -> 60), altrimenti 60.
+# Con il guard i php-cgi non superano i worker: oltre l'80% Apache è saturo.
+if [[ -z "${PHPCGI_MAX:-}" ]]; then
+    mrw=$(awk '$1 == "MaxRequestWorkers" {v = $2} END {print v}' "$HTTPD_CONF" 2>/dev/null || true)
+    if [[ "$mrw" =~ ^[0-9]+$ ]]; then PHPCGI_MAX=$(( mrw * 80 / 100 )); else PHPCGI_MAX=60; fi
+fi
 REMIND_MIN="${REMIND_MIN:-30}"
+set -f   # gli URL in PROBE_URLS contengono ? e [ ]: niente espansione dei glob
 
 # -- Lock: un solo giro alla volta (sotto carico cron potrebbe accavallarli) --
 
@@ -182,10 +189,13 @@ done
 for url in $PROBE_URLS; do
     key="probe_$(printf '%s' "$url" | cksum | awk '{print $1}')"
     rc=0
-    code=$(curl -sS -o /dev/null -w '%{http_code}' -m "$PROBE_TIMEOUT" "$url" 2>/dev/null) || rc=$?
+    # -L: segue fino a 3 redirect; conta solo la risposta finale, che deve essere 2xx
+    # (un sito che rimanda a una pagina di errore o di login non è "sano").
+    code=$(curl -sS -L --max-redirs 3 -o /dev/null -w '%{http_code}' -m "$PROBE_TIMEOUT" "$url" 2>/dev/null) || rc=$?
     why=""
     case "$rc" in
-        0)  [[ "$code" =~ ^[23] ]] || why="HTTP $code" ;;
+        0)  [[ "$code" =~ ^2 ]] || why="HTTP $code" ;;
+        47) why="troppi redirect" ;;
         6)  why="DNS: host non risolto" ;;
         7)  why="connessione rifiutata" ;;
         28) why="timeout dopo ${PROBE_TIMEOUT}s" ;;
@@ -200,9 +210,13 @@ for url in $PROBE_URLS; do
     fi
 done
 
-# cgroup v1: riga "N:memory:/system.slice/httpd.service"; v2: "0::/system.slice/httpd.service"
+# Nel cgroup di MEMORIA di httpd.service? Se c'è la riga del controller memory
+# (cgroup v1, legacy o hybrid) decide solo quella: in hybrid la riga "0::" segue
+# systemd, non la memoria. La riga "0::" vale solo in v2 puro.
 in_httpd_cgroup() {
-    awk -F: '($2 ~ /(^|,)memory(,|$)/ || $1 == "0") && $3 ~ /\/httpd\.service$/ {f=1} END{exit !f}' "$1"
+    awk -F: '$2 ~ /(^|,)memory(,|$)/ {m=1; if ($3 ~ /\/httpd\.service$/) f=1}
+             $1 == "0" && $3 ~ /\/httpd\.service$/ {u=1}
+             END {exit !(m ? f : u)}' "$1"
 }
 if [[ -f "$GUARD_DROPIN" ]]; then
     pid=$(cat "$HTTPD_PIDFILE" 2>/dev/null || true)
@@ -222,17 +236,30 @@ fi
 
 # -- Eventi una tantum: kill di earlyoom e del limite memoria del cgroup ----------
 
+# Durante un'ondata lunga questi eventi si ripetono ogni minuto: si contano a
+# ogni giro e si manda al massimo un'email ogni REMIND_MIN con il totale.
+event_due() { (( NOW - ${ST[$1]:-0} >= REMIND_MIN * 60 )); }
+
 if [[ "$MODE" == run ]] && command -v journalctl >/dev/null 2>&1; then
     since="${ST[journal_since]:-$(( NOW - 120 ))}"
     kills=$(journalctl -u earlyoom --since "@$since" --until "@$NOW" -o cat --no-pager -q 2>/dev/null \
         | grep -E 'sending SIG[A-Z]+ to process' || true)   # non le righe di avvio con le soglie
-    if [[ -z "$kills" ]] || send_mail "earlyoom ha terminato processi" \
-"earlyoom è intervenuto perché RAM e swap erano quasi esaurite:
+    ST[journal_since]=$NOW
+    pending_file="$STATE_DIR/earlyoom.pending"
+    if [[ -n "$kills" ]]; then
+        ST[eo_pending]=$(( ${ST[eo_pending]:-0} + $(grep -c . <<<"$kills") ))
+        { cat "$pending_file" 2>/dev/null || true; echo "$kills"; } | tail -20 > "$pending_file.tmp"
+        mv -f "$pending_file.tmp" "$pending_file"
+    fi
+    n=${ST[eo_pending]:-0}
+    if (( n > 0 )) && event_due eo_last && send_mail "earlyoom ha terminato $n processi" \
+"earlyoom è intervenuto perché RAM e swap erano quasi esaurite: $n processi terminati dall'ultima email.
+Ultimi interventi:
 
-$kills
+$(cat "$pending_file" 2>/dev/null)
 
 $(snapshot)"; then
-        ST[journal_since]=$NOW
+        ST[eo_pending]=0; ST[eo_last]=$NOW; rm -f "$pending_file"
     fi
 fi
 
@@ -243,14 +270,15 @@ done
 if [[ "$MODE" == run && -n "$oom_kill" ]]; then
     prev="${ST[oom_kill]:-}"
     if [[ -n "$prev" ]] && (( oom_kill > prev )); then
-        if send_mail "limite memoria Apache raggiunto" \
-"Il limite di memoria del cgroup httpd.service è stato raggiunto: il kernel ha terminato $(( oom_kill - prev )) processi dentro Apache (di solito php-cgi). Gli altri servizi non sono stati toccati.
+        ST[oom_pending]=$(( ${ST[oom_pending]:-0} + oom_kill - prev ))
+    fi
+    ST[oom_kill]=$oom_kill   # contatore sempre aggiornato (se Apache riparte riparte da 0)
+    n=${ST[oom_pending]:-0}
+    if (( n > 0 )) && event_due oom_last && send_mail "limite memoria Apache raggiunto" \
+"Il limite di memoria del cgroup httpd.service è stato raggiunto: il kernel ha terminato $n processi dentro Apache (di solito php-cgi) dall'ultima email. Gli altri servizi non sono stati toccati.
 
 $(snapshot)"; then
-            ST[oom_kill]=$oom_kill
-        fi
-    else
-        ST[oom_kill]=$oom_kill
+        ST[oom_pending]=0; ST[oom_last]=$NOW
     fi
 fi
 

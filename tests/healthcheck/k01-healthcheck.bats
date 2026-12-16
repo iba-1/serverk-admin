@@ -386,6 +386,99 @@ EOF
     [ "$(mails)" -eq 0 ]
 }
 
+# --- S-1: hybrid cgroup v1 ------------------------------------------------------------
+
+@test "hybrid v1: php-cgi memory moved to an LVE while 0:: says httpd.service -> alert" {
+    touch "$T/guard.conf"; export K01_GUARD_DROPIN="$T/guard.conf"
+    echo 4242 > "$T/httpd.pid"
+    printf '10:memory:/system.slice/httpd.service\n1:name=systemd:/system.slice/httpd.service\n0::/system.slice/httpd.service\n' > "$T/proc/4242/cgroup"
+    mkdir -p "$T/proc/5002"
+    printf '10:memory:/lve/1001\n1:name=systemd:/system.slice/httpd.service\n0::/system.slice/httpd.service\n' > "$T/proc/5002/cgroup"
+    echo 5002 > "$FAKE_PHPCGI_PIDS"
+    run_hc
+    [ "$(mails)" -eq 1 ]
+    grep -q "php-cgi.*5002" "$FAKE_MAIL_LOG"
+}
+
+# --- S-3: event mails at most once per REMIND_MIN ---------------------------------------
+
+@test "earlyoom kills on 5 consecutive runs: 1 mail, then 1 more after 30 min with the count" {
+    for m in 0 1 2 3 4; do
+        echo "sending SIGTERM to process 31$m uid 99 \"php-cgi\": badness 900, VmRSS 50 MiB" > "$FAKE_JOURNAL"
+        at $m; run_hc
+    done
+    [ "$(mails)" -eq 1 ]
+    : > "$FAKE_JOURNAL"
+    at 20; run_hc
+    [ "$(mails)" -eq 1 ]
+    echo "sending SIGTERM to process 3199 uid 99 \"php-cgi\": badness 900, VmRSS 50 MiB" > "$FAKE_JOURNAL"
+    at 30; run_hc
+    [ "$(mails)" -eq 2 ]
+    tail -40 "$FAKE_MAIL_LOG" | grep -q "5 process"     # 4 kills at min 1-4 + 1 at min 30
+}
+
+@test "cgroup OOM kills on 5 consecutive runs: 1 mail, then 1 more after 30 min with the count" {
+    mkdir -p "$T/memcg"
+    for m in 0 1 2 3 4 5; do
+        printf 'oom_kill %s\n' "$((m * 10))" > "$T/memcg/memory.oom_control"
+        at $m; run_hc
+    done
+    [ "$(mails)" -eq 1 ]
+    printf 'oom_kill 70\n' > "$T/memcg/memory.oom_control"
+    at 31; run_hc
+    [ "$(mails)" -eq 2 ]
+    tail -40 "$FAKE_MAIL_LOG" | grep -q "60 process"    # 10 -> 70 since the first mail (min 1)
+}
+
+@test "event mail that fails is retried next run with the accumulated count" {
+    echo 75 > "$FAKE_MAIL_EXIT_FILE"
+    echo 'sending SIGTERM to process 3101 uid 99 "php-cgi": badness 900, VmRSS 50 MiB' > "$FAKE_JOURNAL"
+    at 0; run_hc
+    [ "$(mails)" -eq 0 ]
+    echo 0 > "$FAKE_MAIL_EXIT_FILE"
+    echo 'sending SIGTERM to process 3102 uid 99 "php-cgi": badness 900, VmRSS 50 MiB' > "$FAKE_JOURNAL"
+    at 1; run_hc
+    [ "$(mails)" -eq 1 ]
+    grep -q "2 process" "$FAKE_MAIL_LOG"
+}
+
+# --- S-4: php-cgi threshold follows MaxRequestWorkers -----------------------------------
+
+@test "PHPCGI_MAX default = 80% of MaxRequestWorkers in httpd.conf" {
+    sed -i '/^PHPCGI_MAX=/d' "$T/alert.env"
+    printf 'ServerLimit 256\nMaxRequestWorkers 75\n' > "$T/httpd.conf"
+    export K01_HTTPD_CONF="$T/httpd.conf"
+    echo 60 > "$FAKE_PHPCGI_FILE"; at 0; run_hc; [ "$(mails)" -eq 0 ]
+    echo 61 > "$FAKE_PHPCGI_FILE"; at 1; run_hc; [ "$(mails)" -eq 1 ]
+    grep -q "php-cgi: 61 processi (soglia 60)" "$FAKE_MAIL_LOG"
+}
+
+@test "PHPCGI_MAX default falls back to 60 without httpd.conf" {
+    sed -i '/^PHPCGI_MAX=/d' "$T/alert.env"
+    export K01_HTTPD_CONF="$T/missing.conf"
+    echo 61 > "$FAKE_PHPCGI_FILE"; run_hc
+    grep -q "soglia 60" "$FAKE_MAIL_LOG"
+}
+
+# --- N-7: probe URL handling ----------------------------------------------------------------
+
+@test "probe follows redirects and needs a final 2xx" {
+    sed -i "s|^PROBE_URLS=.*|PROBE_URLS=\"$BASE/redir-ok $BASE/redir-err\"|" "$T/alert.env"
+    at 0; run_hc; at 1; run_hc; at 2; run_hc
+    [ "$(mails)" -eq 1 ]
+    grep -q "$BASE/redir-err: HTTP 500" "$FAKE_MAIL_LOG"
+    ! grep -q "$BASE/redir-ok:" "$FAKE_MAIL_LOG"
+}
+
+@test "probe URLs are not glob-expanded" {
+    mkdir -p "$T/cwd/http:/127.0.0.1:$PORT"
+    touch "$T/cwd/http:/127.0.0.1:$PORT/ok_x=1"
+    sed -i "s|^PROBE_URLS=.*|PROBE_URLS=\"$BASE/ok?x=1\"|" "$T/alert.env"
+    cd "$T/cwd"
+    at 0; run_hc; at 1; run_hc; at 2; run_hc
+    [ "$(mails)" -eq 0 ]
+}
+
 # --- manual test -------------------------------------------------------------------
 
 @test "--test sends a test mail and a success ping" {

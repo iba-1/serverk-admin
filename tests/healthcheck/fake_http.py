@@ -4,6 +4,8 @@
 Routes:
   /ok            200 "ok"
   /err           500
+  /redir-ok      302 -> /ok;   /redir-err  302 -> /err
+  (the query string is ignored for routing)
   /flaky         status code read from <dir of port-file>/flaky (default 200)
   /slow          sleeps 5 s, then 200 (used to trigger the probe timeout)
   /hc/<anything> Healthchecks.io stand-in: 200, appends "<METHOD> <path> <body>" to the log
@@ -30,21 +32,32 @@ class Handler(BaseHTTPRequestHandler):
             with open(HC_LOG, "a", encoding="utf-8") as fh:
                 fh.write("%s %s %s\n" % (self.command, self.path, body.replace("\n", "\\n")))
             return self._reply(200, "OK")
-        if self.path == "/ok":
+        path = self.path.split("?", 1)[0]
+        if path == "/redir-ok":
+            return self._redirect("/ok")
+        if path == "/redir-err":
+            return self._redirect("/err")
+        if path == "/ok":
             return self._reply(200, "ok")
-        if self.path == "/err":
+        if path == "/err":
             return self._reply(500, "error")
-        if self.path == "/flaky":
+        if path == "/flaky":
             try:
                 with open(FLAKY_FILE) as fh:
                     code = int(fh.read().strip() or 200)
             except (OSError, ValueError):
                 code = 200
             return self._reply(code, "flaky")
-        if self.path == "/slow":
+        if path == "/slow":
             time.sleep(5)
             return self._reply(200, "late")
         return self._reply(404, "not found")
+
+    def _redirect(self, location):
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def _reply(self, code, text):
         data = text.encode()

@@ -1,0 +1,13 @@
+# Shaped like cPanel's httpd.service (Type=forking, PIDFile) for the container test.
+[Unit]
+Description=Apache web server managed by cPanel EasyApache (test double)
+After=network.target
+
+[Service]
+Type=forking
+ExecStart=/usr/sbin/httpd -k start
+ExecStop=/usr/sbin/httpd -k graceful-stop
+PIDFile=/run/apache2/httpd.pid
+
+[Install]
+WantedBy=multi-user.target

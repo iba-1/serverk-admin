@@ -206,20 +206,25 @@ swap_accounting_ok() {
 # memory_limit PHP (php.ini globali e per sito) vicino a RLimitMEM: avviso.
 # RLimitMEM limita lo spazio virtuale: oltre a memory_limit servono ~PHP_VIRT_OVERHEAD_MB
 # per interprete, estensioni e librerie.
+# Testo scritto dagli utenti dei siti (valori, nomi di cartella) passa da log/echo -e:
+# tutto ciò che non è un carattere "normale" (backslash, ESC, controlli) diventa "?".
+printable() { local x="${1//[^[:alnum:]._\/+=:@ -]/?}"; printf '%s' "${x:0:${2:-200}}"; }
+
 check_memory_limits() {
-    local ini ml mlmb num n=0
+    local ini ml mlmb num n=0 sini
     while IFS= read -r ini; do
         [[ -f "$ini" ]] || continue
+        sini=$(printable "$ini")
         ml=$(awk -F= '/^[[:space:]]*memory_limit[[:space:]]*=/ {v = $2} END {gsub(/[[:space:]"\047]/, "", v); print v}' "$ini")
         [[ -n "$ml" ]] || continue
         # I file per sito li scrivono gli utenti dei siti e questo script gira come
         # root: il valore NON deve mai arrivare grezzo a $(( )) o (( )), che in bash
         # eseguirebbe ad es. "x[$(comando)]". Solo -1 o cifre (max 15) + K/M/G.
         if [[ "$ml" == -1 ]]; then
-            warn "$ini: memory_limit=-1 (illimitato): RLimitMEM ${RLIMIT_MEM_SOFT_MB}M diventa il limite reale"; n=$((n+1)); continue
+            warn "$sini: memory_limit=-1 (illimitato): RLimitMEM ${RLIMIT_MEM_SOFT_MB}M diventa il limite reale"; n=$((n+1)); continue
         fi
         if ! [[ "$ml" =~ ^([0-9]{1,15})([KkMmGg]?)$ ]]; then
-            warn "$ini: memory_limit non riconosciuto (ignorato): ${ml:0:40}"; continue
+            warn "$sini: memory_limit non riconosciuto (ignorato): $(printable "$ml" 40)"; continue
         fi
         num=$(( 10#${BASH_REMATCH[1]} ))
         case "${BASH_REMATCH[2]}" in
@@ -229,7 +234,7 @@ check_memory_limits() {
             *)    mlmb=$(( num / 1048576 )) ;;
         esac
         if (( mlmb + PHP_VIRT_OVERHEAD_MB > RLIMIT_MEM_SOFT_MB )); then
-            warn "$ini: memory_limit=$ml + ~${PHP_VIRT_OVERHEAD_MB} MB supera RLimitMEM ${RLIMIT_MEM_SOFT_MB}M: richieste pesanti di quel sito possono fallire (valuta RLIMIT_MEM_SOFT_MB)"
+            warn "$sini: memory_limit=$ml + ~${PHP_VIRT_OVERHEAD_MB} MB supera RLimitMEM ${RLIMIT_MEM_SOFT_MB}M: richieste pesanti di quel sito possono fallire (valuta RLIMIT_MEM_SOFT_MB)"
             n=$((n+1))
         fi
     done < <(

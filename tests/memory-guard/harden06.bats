@@ -5,7 +5,7 @@
 # /sys/fs/cgroup, /proc, httpd.conf and system commands are faked.
 # Run: tests/healthcheck/run.sh tests/memory-guard/harden06.bats
 
-SCRIPT="$BATS_TEST_DIRNAME/../../harden-06-memory-guard.sh"
+SCRIPT="${H06_SCRIPT:-$BATS_TEST_DIRNAME/../../harden-06-memory-guard.sh}"   # H06_SCRIPT: run against another version
 LIMIT=5368709120          # 5120 MB
 UNLIMITED=9223372036854771712
 
@@ -195,20 +195,43 @@ h6() {
     [[ "$output" != *"a/public_html/php.ini"* ]]
 }
 
+@test "memory_limit payload PATH[\$(cmd)] does not run as root (set -u does not stop a set name)" {
+    S="$T/home"
+    mkdir -p "$S/evil/public_html"
+    printf 'memory_limit = PATH[$(touch${IFS}%s/pwned-path)]M\n' "$T" > "$S/evil/public_html/.user.ini"
+    h6 "PHP_INI_GLOBAL=(); SITES_ROOT='$S'; check_memory_limits; echo rc=\$?"
+    [ ! -e "$T/pwned-path" ]
+    [[ "$output" == *"rc=0"* ]]
+}
+
 @test "memory_limit pre-flight never evaluates file content (site users write .user.ini; we run as root)" {
     S="$T/home"
     mkdir -p "$S/evil/public_html" "$S/ok/public_html"
     printf 'memory_limit = x[$(touch${IFS}%s/pwned-m)]M\n' "$T" > "$S/evil/public_html/.user.ini"
     printf 'memory_limit = y[$(touch${IFS}%s/pwned-g)]G\n' "$T" > "$S/evil/public_html/php.ini"
-    mkdir -p "$S/evil2/public_html"
+    mkdir -p "$S/evil2/public_html" "$S/evil3/public_html"
     printf 'memory_limit = z[$(touch${IFS}%s/pwned-b)]\n' "$T" > "$S/evil2/public_html/php.ini"
+    printf 'memory_limit = a[$(touch %s/pwned-space)]M\n' "$T" > "$S/evil3/public_html/.user.ini"
     echo "memory_limit = 0x7fffffff" > "$S/ok/public_html/php.ini"
     h6 "PHP_INI_GLOBAL=(); SITES_ROOT='$S'; check_memory_limits; echo rc=\$?"
     [ ! -e "$T/pwned-m" ]
     [ ! -e "$T/pwned-g" ]
     [ ! -e "$T/pwned-b" ]
+    [ ! -e "$T/pwned-space" ]
     [[ "$output" == *"rc=0"* ]]
     [[ "$output" == *"evil/public_html/.user.ini"*"non riconosciuto"* ]]
+}
+
+@test "memory_limit pre-flight output carries no terminal escapes from site files or paths" {
+    S="$T/home"
+    mkdir -p "$S/esc/public_html" "$S/d\\033[2J/public_html"
+    printf 'memory_limit = \\033]0;pwn\\007\n' > "$S/esc/public_html/.user.ini"
+    echo "memory_limit = 512M" > "$S/d\\033[2J/public_html/php.ini"
+    h6 "PHP_INI_GLOBAL=(); SITES_ROOT='$S'; check_memory_limits"
+    [[ "$output" == *"esc/public_html/.user.ini"* ]]
+    [[ "$output" == *"512M"* ]]
+    [[ "$output" != *$'\e]0;pwn'* ]]
+    [[ "$output" != *$'\e[2J'* ]]
 }
 
 # --- N-4: module detection must not depend on a SIGPIPE race -------------------------------

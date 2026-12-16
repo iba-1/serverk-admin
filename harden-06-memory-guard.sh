@@ -201,6 +201,9 @@ verify_cgroup() {
         local sw; sw=$(cat "$d/memory.memsw.limit_in_bytes")
         if [[ "$sw" == "$lim" ]]; then ok "memory.memsw.limit_in_bytes = limite (niente swap per Apache)"
         else warn "memory.memsw.limit_in_bytes = $sw (≠ limite): Apache può usare swap"; fi
+    elif [[ -d /sys/fs/cgroup/memory ]]; then
+        warn "memory.memsw.limit_in_bytes assente (kernel senza swap accounting, opzione di boot swapaccount=1):"
+        warn "  oltre il limite Apache può andare in swap invece di essere terminato; earlyoom resta come rete"
     fi
     master=$(cat "$HTTPD_PIDFILE" 2>/dev/null || true)
     if [[ -z "$master" ]] || ! in_httpd_cgroup "$master"; then

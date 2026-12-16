@@ -285,7 +285,10 @@ $body"; then
             ST[last_sent]=$NOW
         fi
     fi
-    hc_ping "/fail" "$list"
+    # Healthchecks.io è un servizio esterno: niente URL dei clienti, solo "#n".
+    hc_list="$list"; n=0
+    for url in $PROBE_URLS; do n=$((n + 1)); hc_list=${hc_list//"$url"/"#$n"}; done
+    hc_ping "/fail" "$hc_list"
 else
     if [[ "$status" == alert ]]; then
         mins=$(( (NOW - ${ST[since]:-$NOW}) / 60 ))

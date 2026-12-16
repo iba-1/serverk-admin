@@ -201,6 +201,17 @@ hc_lines() { cat "$FAKE_DIR/hc.log"; }
     ! grep -q "$BASE/ok:" "$FAKE_MAIL_LOG"
 }
 
+@test "Healthchecks /fail body never contains the probe URLs (client domains)" {
+    sed -i "s|^PROBE_URLS=.*|PROBE_URLS=\"$BASE/ok $BASE/err\"|" "$T/alert.env"
+    at 0; run_hc
+    at 1; run_hc
+    : > "$FAKE_DIR/hc.log"
+    at 2; run_hc
+    grep -q "^POST /hc/test-uuid/fail .*Probe #2" "$FAKE_DIR/hc.log"
+    ! grep -q "/err" "$FAKE_DIR/hc.log"
+    grep -q "$BASE/err" "$FAKE_MAIL_LOG"      # the email (to the admin) keeps the URL
+}
+
 @test "probe success resets the consecutive failure counter" {
     sed -i "s|^PROBE_URLS=.*|PROBE_URLS=\"$BASE/flaky\"|" "$T/alert.env"
     echo 500 > "$FAKE_DIR/flaky"

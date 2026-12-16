@@ -67,64 +67,130 @@ Cinque script indipendenti, ciascuno con dry-run, backup e rollback:
 ## Memory guard: avvisa, contieni, recupera
 
 Nato dall'incidente del 15/12/2026: un'ondata di bot su due siti legacy ha generato ~900 `php-cgi`
-(≈7 GB) e il server è rimasto inutilizzabile per 8 ore. Il PHP gira come CGI sotto `nobody`, quindi
-nessun limite (né LVE né Apache) fermava la crescita. Bloccare i bot non basta: arrivavano da ~170 IP.
-La soluzione limita il danno qualunque sia l'origine del traffico.
+(≈7 GB). RAM e swap si sono esaurite e il server è rimasto inutilizzabile per circa 8 ore; l'OOM killer
+del kernel è intervenuto solo dopo 5 ore, uccidendo anche MariaDB, DNS e lfd. Il PHP gira come CGI sotto
+`nobody`, quindi nessun limite (né LVE né Apache) fermava la crescita. Bloccare i bot non basta: arrivavano
+da ~170 IP. Questi script limitano il danno qualunque sia l'origine del traffico.
 
 | Pezzo | Ruolo | Cosa fa |
 |---|---|---|
-| `monitor/k01-healthcheck.sh` | avvisa | Ogni minuto: MemAvailable, swap, load, numero di `php-cgi`, probe HTTP di pagine PHP reali, Apache dentro il suo cgroup, interventi di earlyoom e del limite cgroup. Email all'inizio, promemoria ogni 30 min, email "risolto". Ping Healthchecks.io a ogni giro (`/fail` se c'è un problema). |
-| `harden-06-memory-guard.sh` | contiene | Apache e tutti i `php-cgi` in un cgroup con `MemoryLimit` (≈5 GB su 8): un'ondata viene uccisa dentro Apache e MariaDB, posta, DNS e SSH restano su. `Timeout` 300 → 60, `CGIDScriptTimeout` 60, `MaxRequestWorkers` dimensionato sulla RAM, `RLimitMEM`/`RLimitCPU` per singolo CGI. |
-| earlyoom (installato da harden-06) | recupera | Se RAM e swap scendono sotto il 10% uccide prima i `php-cgi`, mai `mariadbd`, `sshd`, `exim`, `dovecot`, `pdns_server`, `cpsrvd`, `lfd`. Pochi secondi invece di 5 ore di swap. |
+| `monitor/k01-healthcheck.sh` | avvisa | Ogni minuto controlla RAM, swap, load, numero di `php-cgi` e 2-3 pagine PHP reali. Manda un'email quando inizia un problema, un promemoria ogni 30 min e un'email "risolto". A ogni giro fa un ping a Healthchecks.io, che avvisa da fuori se il server smette di rispondere. |
+| `harden-06-memory-guard.sh` | contiene | Mette Apache e tutti i `php-cgi` in un *cgroup* (un recinto del kernel con un suo limite di memoria) da 5 GB su 8: un'ondata viene uccisa dentro Apache e MariaDB, posta, DNS e SSH restano su. Abbassa `Timeout` da 300 a 60 s, limita `MaxRequestWorkers` a 75, mette un limite per singolo CGI. |
+| earlyoom (installato da harden-06) | recupera | Se RAM disponibile **e** swap libera scendono sotto il 10%, uccide processi scegliendo prima i `php-cgi` ed evitando (non esclude in modo assoluto) `mariadbd`, `sshd`, `exim`, `dovecot`, `pdns_server`, `cpsrvd`, `lfd`, `httpd`, `systemd`, `crond`, `chkservd`, `tailwatchd`. Interviene in secondi, non in ore. |
 
-### Installazione degli avvisi
+### Prima di iniziare
+
+- Si lavora **sul server, come root**, da una copia completa del repo (servono anche `monitor/`):
+  `git clone https://github.com/iba-1/serverk-admin.git /root/serverk-admin && cd /root/serverk-admin`
+  (oppure `scp -r serverk-admin root@server:/root/`).
+- Ordine: **prima gli avvisi, poi il memory guard**, così ogni intervento del guard arriva per email.
+- Prerequisiti: exim che consegna posta verso l'esterno (con SPF valido per il mittente scelto, altrimenti
+  le email finiscono in spam), EPEL abilitato e accesso a internet (per `dnf install earlyoom`),
+  un account Healthchecks.io con un canale di notifica configurato (email/app/SMS).
+
+### 1. Avvisi (k01-healthcheck)
 
 ```bash
 # Su Healthchecks.io: nuovo check, Period 1 minuto, Grace 4 minuti (avvisa dopo 5 minuti di silenzio)
 bash monitor/install-k01-healthcheck.sh --dry-run
-bash monitor/install-k01-healthcheck.sh            # chiede destinatario, mittente, ping URL, 2-3 URL PHP
+bash monitor/install-k01-healthcheck.sh            # chiede destinatari, mittente, ping URL, 2-3 URL PHP
 ```
 
-L'installer crea `/usr/local/sbin/k01-healthcheck.sh`, `/etc/cron.d/k01-healthcheck` e `/root/.k01-alert.env`
-(mode 600) con destinatari, ping URL e URL da sondare: questi valori **non** vanno nel repo
-(esempio con segnaposto: `monitor/k01-alert.env.example`). Alla fine manda un'email di prova e un ping.
-Un env file esistente non viene toccato senza `--reconfigure`. Backup e `rollback.sh` in `/root/k01-healthcheck-backup_*`.
+L'installer crea `/usr/local/sbin/k01-healthcheck.sh`, `/etc/cron.d/k01-healthcheck` (ogni minuto) e
+`/root/.k01-alert.env` (mode 600) con destinatari (anche più di uno, separati da virgola), mittente, ping URL
+e URL da sondare. Questi valori **non** vanno nel repo (esempio con segnaposto: `monitor/k01-alert.env.example`).
+Alla fine propone un'email di prova e un ping: controlla che arrivino entrambi. Un env file esistente non viene
+toccato senza `--reconfigure`. Backup e `rollback.sh` in `/root/k01-healthcheck-backup_*`
+(il rollback lascia lo stato in `/var/lib/k01-healthcheck`, cancellabile a mano).
 
-L'email esce da exim sullo stesso server: se il server si blocca del tutto, avvisa Healthchecks.io.
+URL da sondare: pagine PHP vere ma leggere, che rispondono 2xx/3xx, di 2-3 siti diversi (meglio uno dei siti
+legacy). Il probe parte dal server stesso, ogni minuto; l'allarme scatta al terzo fallimento di fila.
+
+| Soglia (default, cambiabile nell'env file) | Variabile |
+|---|---|
+| RAM disponibile < 10% | `MEM_AVAIL_MIN_PCT` |
+| swap usata > 50% | `SWAP_USED_MAX_PCT` |
+| load a 1 min > 3 × CPU | `LOAD1_MAX` |
+| più di 100 `php-cgi` | `PHPCGI_MAX` |
+| probe fallito 3 volte di fila, timeout 10 s | `PROBE_FAILS`, `PROBE_TIMEOUT` |
+| promemoria ogni 30 min | `REMIND_MIN` |
+
 Log: `journalctl -t k01-healthcheck`. Prova manuale: `k01-healthcheck.sh --test`.
-Soglie (sovrascrivibili nell'env file): MemAvailable < 10%, swap usata > 50%, load > 3×CPU, più di 100 `php-cgi`,
-probe fallito 3 volte di fila (timeout 10 s).
+I controlli sul cgroup di Apache si attivano da soli quando è installato harden-06.
 
-### Applicazione del memory guard
+**Cosa fare quando arriva un avviso**
+
+| Avviso | Significato | Azione |
+|---|---|---|
+| ALLARME MemAvailable / Swap / Load / php-cgi | ondata in corso | `domlogs` per trovare sito e IP; il guard contiene, non blocca il traffico |
+| ALLARME Probe | un sito di prova non risponde | aprirlo da browser, `tail /etc/apache2/logs/error_log` |
+| limite memoria Apache raggiunto | il kernel ha ucciso `php-cgi` dentro Apache | niente se poi arriva RISOLTO; se si ripete, cercare la causa nei log |
+| earlyoom ha terminato processi | RAM e swap quasi finite fuori da Apache | guardare quali processi (nel testo dell'email) |
+| Apache / php-cgi fuori dal cgroup | il limite non si applica più | `systemctl restart httpd`, poi `bash harden-06-memory-guard.sh --verify` |
+| Healthchecks.io: check "down" | il server non invia più ping da 5 min | il server è bloccato o senza rete: console del provider |
+
+Durante un problema arrivano sia l'email sia, da Healthchecks.io, la notifica del ping `/fail`: è voluto,
+perché l'email esce dallo stesso server che sta male.
+
+### 2. Memory guard (harden-06)
 
 ```bash
-bash harden-06-memory-guard.sh --dry-run           # mostra stato attuale e valori calcolati
-bash harden-06-memory-guard.sh                     # fasi interattive, fuori orario di punta
-bash /root/harden-06-backup_<timestamp>/rollback.sh   # annulla tutto
+bash harden-06-memory-guard.sh --dry-run           # stato attuale e valori che verranno applicati
+bash harden-06-memory-guard.sh                     # fasi interattive, fuori orario di punta (pochi minuti)
+bash harden-06-memory-guard.sh --verify            # controllo, anche nei giorni seguenti
 ```
 
-Le modifiche passano dai meccanismi supportati da cPanel, così gli aggiornamenti non le annullano:
-`Cpanel::EA4::Conf` per `Timeout`, `MaxRequestWorkers`, `RLimitMEM`, `RLimitCPU`
-([guida cPanel](https://api.docs.cpanel.net/guides/guide-to-perl/guide-to-perl-in-cpanel-apache-configuration/)),
-un blocco marcato nell'include EA4 `pre_virtualhost_global.conf` per `CGIDScriptTimeout`
-(il resto del file, con le mitigazioni php2shell, resta com'è), e un drop-in
-`/etc/systemd/system/httpd.service.d/k01-memory-guard.conf`. Prima di ogni restart: `httpd -t`; se fallisce lo script
-ripristina da solo. Dopo il restart verifica che il master Apache sia nel cgroup `httpd.service`: se cPanel
-lo riavviasse fuori da systemd, k01-healthcheck lo segnala.
+Le fasi, ognuna con conferma (`y` procede, `n` salta, `q` esce; `--yes` le esegue tutte):
 
-Valori regolabili da variabili d'ambiente, ad esempio `HTTPD_MEMORY_LIMIT_MB=4608`, `RLIMIT_MEM_SOFT_MB=1024`,
-`EARLYOOM_MEM_PCT=8`. Se un `memory_limit` PHP è vicino a `RLimitMEM` il pre-flight lo segnala.
+| Fase | Cosa fa | Se qualcosa va storto |
+|---|---|---|
+| 0 | backup in `/root/harden-06-backup_<data>_<pid>/` e `rollback.sh` | senza questa fase le altre vengono saltate |
+| 1 | `Timeout 60`, `MaxRequestWorkers 75`, `RLimitMEM` 768/1024 MB e `RLimitCPU` 60/120 s per CGI via `Cpanel::EA4::Conf`; `CGIDScriptTimeout 60` in un blocco marcato di `pre_virtualhost_global.conf`; rebuild, `httpd -t`, restart | ripristina da solo `ea4.conf` e include |
+| 2 | drop-in `/etc/systemd/system/httpd.service.d/k01-memory-guard.conf` (`MemoryLimit=5120M`, niente swap per Apache), restart, verifica | toglie da solo il drop-in e riavvia Apache senza limite; la fase 1 resta |
+| 3 | installa e configura earlyoom | le fasi 1-2 restano applicate e valide da sole |
+| 4 | verifica: legge il limite dal kernel (`memory.limit_in_bytes`), controlla che master Apache, figli e `php-cgi` siano nel cgroup, earlyoom attivo | si ferma con l'errore esplicito |
+
+Le modifiche passano dai meccanismi supportati da cPanel, così gli aggiornamenti non le annullano:
+`Cpanel::EA4::Conf` ([guida cPanel](https://api.docs.cpanel.net/guides/guide-to-perl/guide-to-perl-in-cpanel-apache-configuration/)),
+l'[Include Editor](https://docs.cpanel.net/whm/service-configuration/include-editor/) (stesso file, solo il blocco
+`# BEGIN k01-memory-guard`; le mitigazioni php2shell restano) e un drop-in systemd.
+
+Effetti sui siti, da sapere prima:
+- Apache si riavvia due volte (fasi 1 e 2).
+- Uno script PHP che dura più di 60 s (export, cron chiamati via HTTP) o usa più di 60 s di CPU viene terminato.
+- `MaxRequestWorkers 75` vale per **tutte** le connessioni di tutti i siti, anche file statici: nei picchi
+  le richieste in più aspettano in coda invece di creare nuovi `php-cgi`. Il valore viene da
+  (5120 − 512) MB / 50 MB per `php-cgi`, arrotondato a multipli di 25.
+- `RLimitMEM` limita la memoria **virtuale** di ogni processo CGI, non quella residente. Il pre-flight avvisa se
+  un `memory_limit` nei php.ini globali (`ea-php*`, `alt-php*`) è vicino al limite; i php.ini per account non li legge.
+- Quando il cgroup è pieno il kernel uccide il processo più grande al suo interno, in pratica un `php-cgi`:
+  il visitatore vede un errore 500, il master Apache resta (verificato nel test sotto).
+
+Valori regolabili da variabili d'ambiente prima del comando, ad esempio
+`HTTPD_MEMORY_LIMIT_MB=4608 RLIMIT_MEM_SOFT_MB=1024 RLIMIT_MEM_HARD_MB=1536 bash harden-06-memory-guard.sh`.
+L'elenco completo è in testa allo script. Per cambiarli si riesegue lo script (crea un nuovo backup).
+
+Log dell'esecuzione: `/root/harden-06-memory-guard_<data>.log`.
+
+**Rollback**: `bash /root/harden-06-backup_<data>_<pid>/rollback.sh` toglie drop-in ed earlyoom (o ne ripristina
+config e stato se c'era già), ripristina Apache e lo riavvia. Se `ea4.conf` o l'include sono stati modificati dopo
+(WHM, altri script) rimette solo i valori che harden-06 aveva cambiato e toglie solo il suo blocco; altrimenti
+rimette i file del backup identici. Dopo più esecuzioni, per tornare allo stato originale usa il backup **più vecchio**.
 
 ### Test
 
+Girano su una workstation con Docker, mai sul server:
+
 ```bash
 tests/healthcheck/run.sh tests/healthcheck/    # bats in container AlmaLinux 8 (healthcheck + installer)
-tests/memory-guard/run.sh                      # AlmaLinux 8 + systemd + Apache, cPanel simulato
+tests/memory-guard/run.sh                      # AlmaLinux 8 + systemd + Apache, cPanel simulato (serve internet)
 ```
 
-Il secondo test usa un cPanel finto (solo `Cpanel::EA4::Conf`, `rebuildhttpdconf` e un `httpd.service` di tipo forking)
-e gira su Docker Desktop, che ha cgroup **v2**: la parte cgroup v1 del server (`MemoryLimit` → `memory.limit_in_bytes`,
-`memory.memsw`) non è riproducibile in locale e va verificata con il `--dry-run` e la fase 4 sul server.
+Il primo stampa `ok` per ogni caso; il secondo una riga `PASS`/`FAIL` per controllo e `RESULT: 0 failure(s)`.
+Il secondo usa un cPanel finto (solo `Cpanel::EA4::Conf`, `rebuildhttpdconf` e un `httpd.service` di tipo forking)
+e gira su Docker Desktop, che ha cgroup **v2**. La parte cgroup v1 del server (`MemoryLimit` →
+`memory.limit_in_bytes`, `memory.memsw.limit_in_bytes`) **non è testata in locale**: sul server la verifica è
+`bash harden-06-memory-guard.sh --verify` subito dopo l'applicazione.
 
 ## php2shell (CVE-2026-109618 / 109619)
 
